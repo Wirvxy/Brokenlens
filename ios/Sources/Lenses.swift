@@ -19,12 +19,43 @@ enum LensKind: String, CaseIterable, Identifiable {
 
     var isBack: Bool { self != .front }
 
-    func device() -> AVCaptureDevice? {
+    private var deviceType: AVCaptureDevice.DeviceType {
         switch self {
-        case .ultraWide: return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
-        case .wide: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-        case .telephoto: return AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
-        case .front: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        case .ultraWide: return .builtInUltraWideCamera
+        case .wide, .front: return .builtInWideAngleCamera
+        case .telephoto: return .builtInTelephotoCamera
+        }
+    }
+
+    func device() -> AVCaptureDevice? {
+        let position: AVCaptureDevice.Position = isBack ? .back : .front
+        if let direct = AVCaptureDevice.default(deviceType, for: .video, position: position) {
+            return direct
+        }
+        // If iOS hides a lens on its own, it can still be reachable through
+        // the multi-camera device it belongs to.
+        guard isBack else { return nil }
+        let virtualTypes: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera]
+        for virtualType in virtualTypes {
+            if let virtual = AVCaptureDevice.default(virtualType, for: .video, position: .back),
+               let member = virtual.constituentDevices.first(where: { $0.deviceType == deviceType }) {
+                return member
+            }
+        }
+        return nil
+    }
+
+    /// Every camera iOS reports, for the info panel.
+    static func diagnostics() -> [String] {
+        let types: [AVCaptureDevice.DeviceType] = [
+            .builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera,
+            .builtInDualCamera, .builtInDualWideCamera, .builtInTripleCamera, .builtInTrueDepthCamera,
+        ]
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified)
+        return discovery.devices.map { device in
+            let side = device.position == .front ? "Front" : "Back"
+            let type = device.deviceType.rawValue.replacingOccurrences(of: "AVCaptureDeviceTypeBuiltIn", with: "")
+            return "\(side) · \(type) · \(device.localizedName)"
         }
     }
 
@@ -105,6 +136,9 @@ final class LensStore: ObservableObject {
     @Published var setupDone: Bool {
         didSet { UserDefaults.standard.set(setupDone, forKey: "setupDone") }
     }
+    @Published var showInfo: Bool {
+        didSet { UserDefaults.standard.set(showInfo, forKey: "showInfo") }
+    }
 
     init() {
         let defaults = UserDefaults.standard
@@ -115,6 +149,7 @@ final class LensStore: ObservableObject {
         choices = loaded
         mirrorFront = defaults.object(forKey: "mirrorFront") as? Bool ?? true
         setupDone = defaults.bool(forKey: "setupDone")
+        showInfo = defaults.bool(forKey: "showInfo")
     }
 
     func profile(for lens: LensKind) -> CaptureProfile? {

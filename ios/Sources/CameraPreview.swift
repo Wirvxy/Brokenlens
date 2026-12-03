@@ -7,7 +7,7 @@ final class PreviewUIView: UIView {
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 
     var onTap: ((CGPoint, CGPoint) -> Void)?   // (point in view, point for the camera)
-    var onPinch: ((CGFloat, Bool) -> Void)?    // (scale, began)
+    var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -25,9 +25,10 @@ final class PreviewUIView: UIView {
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
-        case .began: onPinch?(gesture.scale, true)
-        case .changed: onPinch?(gesture.scale, false)
-        default: break
+        case .began, .changed, .ended, .cancelled, .failed:
+            onPinch?(gesture.scale, gesture.state)
+        default:
+            break
         }
     }
 }
@@ -36,7 +37,7 @@ struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var onLayer: (AVCaptureVideoPreviewLayer) -> Void
     var onTap: ((CGPoint, CGPoint) -> Void)? = nil
-    var onPinch: ((CGFloat, Bool) -> Void)? = nil
+    var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()

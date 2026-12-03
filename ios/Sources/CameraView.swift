@@ -87,7 +87,7 @@ struct CameraView: View {
                         camera.focus(at: devicePoint)
                         showFocus(at: viewPoint)
                     },
-                    onPinch: { scale, began in camera.pinch(scale: scale, began: began) }
+                    onPinch: { scale, state in camera.pinch(scale: scale, state: state) }
                 )
                 .aspectRatio(camera.previewAspect, contentMode: .fit)
                 .overlay(alignment: .topLeading) {
@@ -111,6 +111,16 @@ struct CameraView: View {
                         .background(Capsule().fill(Color.black.opacity(0.65)))
                         .foregroundColor(.white)
                         .transition(.opacity)
+                }
+                if store.showInfo, !camera.infoLine.isEmpty {
+                    Text(camera.infoLine)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.6)))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
                 }
                 if let note = camera.servingNote {
                     Text(note)

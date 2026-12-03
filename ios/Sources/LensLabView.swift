@@ -8,6 +8,7 @@ struct LensLabView: View {
     @State private var expanded: LensKind?
     @State private var busy = false
     @State private var results: [String: Bool] = [:]
+    @State private var diagnostics: [String] = LensKind.diagnostics()
 
     var body: some View {
         NavigationStack {
@@ -55,6 +56,22 @@ struct LensLabView: View {
                         Toggle("Mirror front camera", isOn: $store.mirrorFront)
                     } footer: {
                         Text("On: front photos look like a mirror, the same as the preview.")
+                    }
+
+                    Section {
+                        Toggle("Show camera info on screen", isOn: $store.showInfo)
+                        if !camera.infoLine.isEmpty {
+                            Text("Now: " + camera.infoLine).font(.caption)
+                        }
+                        Text("Lenses the app can open: " + camera.hardwareLenses.map(\.name).joined(separator: ", "))
+                            .font(.caption)
+                        ForEach(diagnostics, id: \.self) { line in
+                            Text(line).font(.caption).foregroundColor(.secondary)
+                        }
+                    } header: {
+                        Text("Camera info")
+                    } footer: {
+                        Text("Take a screenshot of this section if something looks wrong.")
                     }
                 }
             }

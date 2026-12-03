@@ -26,6 +26,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var noWorkingCamera = false
     @Published var flashMode: AVCaptureDevice.FlashMode = .auto
     @Published var statusLine = ""
+    @Published private(set) var infoLine = ""
 
     let session = AVCaptureSession()
     let store: LensStore
@@ -53,6 +54,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var lastShotAt = Date.distantPast
     private var interrupted = false
     private var pinchBase: CGFloat = 1
+    private var pinching = false
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var previewObservation: NSKeyValueObservation?
     private var watchdog: Timer?
@@ -63,7 +65,7 @@ final class CameraManager: NSObject, ObservableObject {
         case skipped
         case zoomOnly
         case restarted
-        case configured(ok: Bool, aspect: CGFloat, flash: Bool)
+        case configured(ok: Bool, aspect: CGFloat, flash: Bool, info: String)
     }
 
     init(store: LensStore) {
@@ -115,8 +117,9 @@ final class CameraManager: NSObject, ObservableObject {
     var zoomPresets: [CGFloat] {
         guard !isFront else { return [] }
         let range = zoomRange
-        let presets = hardwareLenses.filter(\.isBack).map(base).filter { range.contains($0) }
-        return Array(Set(presets)).sorted()
+        var presets = Set(hardwareLenses.filter(\.isBack).map(base))
+        presets.insert(1) // 1× is always offered, even if another lens has to cover it
+        return presets.filter { range.contains($0) }.sorted()
     }
 
     /// e.g. "1× via Ultra Wide" when the main lens is off.
@@ -137,7 +140,14 @@ final class CameraManager: NSObject, ObservableObject {
             guard hardwareLenses.contains(.front), let profile = store.profile(for: .front) else { return nil }
             return CapturePlan(lens: .front, profile: profile, deviceZoom: zoom, mirror: store.mirrorFront)
         }
-        guard let lens = backLens(for: zoom), let profile = store.profile(for: lens) else { return nil }
+        guard var lens = backLens(for: zoom) else { return nil }
+        // While pinching in, keep the current lens (digital zoom) so the preview
+        // doesn't freeze mid-gesture; the lens switch happens when the fingers lift.
+        if pinching, let active = activeLens, active.isBack,
+           usableBackLenses.contains(active), zoom >= base(active) - 0.01 {
+            lens = active
+        }
+        guard let profile = store.profile(for: lens) else { return nil }
         return CapturePlan(lens: lens, profile: profile, deviceZoom: zoom / base(lens), mirror: false)
     }
 
@@ -178,8 +188,18 @@ final class CameraManager: NSObject, ObservableObject {
         applyCurrentPlan()
     }
 
-    func pinch(scale: CGFloat, began: Bool) {
-        if began { pinchBase = zoom }
+    func pinch(scale: CGFloat, state: UIGestureRecognizer.State) {
+        switch state {
+        case .began:
+            pinchBase = zoom
+            pinching = true
+        case .changed:
+            break
+        default:
+            pinching = false
+            applyCurrentPlan() // now move to the right lens for this zoom
+            return
+        }
         setZoom(pinchBase * scale)
     }
 
@@ -274,7 +294,7 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
         didExecute(plan, outcome)
-        if case .configured(let ok, _, _) = outcome, !ok {
+        if case .configured(let ok, _, _, _) = outcome, !ok {
             statusLine = "✗ \(lens.name) · \(profile.name): couldn't open"
             return false
         }
@@ -349,13 +369,18 @@ final class CameraManager: NSObject, ObservableObject {
 
         var aspect: CGFloat = 3.0 / 4.0
         var flash = false
+        var info = ""
         if ok, let device = deviceInput?.device {
             let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
             let w = CGFloat(dims.width), h = CGFloat(dims.height)
             if w > 0, h > 0 { aspect = min(w, h) / max(w, h) }
             flash = photoOutput.supportedFlashModes.contains(.on)
+            let frame = device.activeVideoMinFrameDuration.seconds
+            let fps = frame > 0 ? Int((1 / frame).rounded()) : 0
+            let photo = photoOutput.maxPhotoDimensions
+            info = "\(plan.lens.name) · \(plan.profile.name) · preview \(dims.width)×\(dims.height) @\(fps)fps · photo \(photo.width)×\(photo.height)"
         }
-        return .configured(ok: ok, aspect: aspect, flash: flash)
+        return .configured(ok: ok, aspect: aspect, flash: flash, info: info)
     }
 
     private func setupOutputsIfNeeded() {
@@ -424,6 +449,13 @@ final class CameraManager: NSObject, ObservableObject {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = plan.mirror
         }
+        // Faster shutter: lets the next photo start while the last one is still processing.
+        if photoOutput.isResponsiveCaptureSupported, !photoOutput.isResponsiveCaptureEnabled {
+            photoOutput.isResponsiveCaptureEnabled = true
+        }
+        if photoOutput.isFastCapturePrioritizationSupported, !photoOutput.isFastCapturePrioritizationEnabled {
+            photoOutput.isFastCapturePrioritizationEnabled = true
+        }
         return true
     }
 
@@ -450,7 +482,11 @@ final class CameraManager: NSObject, ObservableObject {
                 let d = dims($0)
                 return d.height > 0 && abs(Double(d.width) / Double(d.height) - 4.0 / 3.0) < 0.01
             }
-            let pool = fourByThree.isEmpty ? candidates : fourByThree
+            let all = fourByThree.isEmpty ? candidates : fourByThree
+            // Same photo quality, but a lighter live preview stream (≤ ~2K wide) when possible.
+            let bestPhoto = all.map(photoArea).max() ?? 0
+            let light = all.filter { dims($0).width <= 2016 && Double(photoArea($0)) >= Double(bestPhoto) * 0.95 }
+            let pool = light.isEmpty ? all : light
             return pool.max { a, b in
                 if photoArea(a) != photoArea(b) { return photoArea(a) < photoArea(b) }
                 return videoArea(a) > videoArea(b) // same photo size: prefer the lighter sensor mode
@@ -470,9 +506,10 @@ final class CameraManager: NSObject, ObservableObject {
             break
         case .restarted:
             configuredAt = Date()
-        case .configured(let ok, let aspect, let flash):
+        case .configured(let ok, let aspect, let flash, let info):
             if ok {
                 configuredAt = Date()
+                infoLine = info
                 activeLens = plan.lens
                 activeProfile = plan.profile
                 previewAspect = aspect
