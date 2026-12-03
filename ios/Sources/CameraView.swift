@@ -102,7 +102,7 @@ extension CaptureMode {
         case .portrait: return "Portrait blurs the background behind people"
         case .cinematic: return "Cinematic blurs the background behind people · added after you stop"
         case .timelapse: return "Time-lapse plays 15× faster · keep the phone still"
-        case .slomo: return "Slo-mo · plays back slowly in Photos"
+        case .slomo: return "Slo-mo · films at high speed for slow motion"
         default: return nil
         }
     }

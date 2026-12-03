@@ -1104,7 +1104,7 @@ final class CameraManager {
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
         let flash: AVCaptureDevice.FlashMode = mode.isVideo ? .off : flashMode
         let quality = mode.isVideo ? AVCapturePhotoOutput.QualityPrioritization.speed : (activeProfile?.quality.av ?? .balanced)
-        let crop: CGFloat? = mode.pipeline == .photo ? store.photoAspect.longToShort : nil
+        let crop: CGFloat? = mode == .photo ? store.photoAspect.longToShort : nil
         let portrait = mode == .portrait
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
