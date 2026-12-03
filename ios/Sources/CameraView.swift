@@ -139,6 +139,13 @@ struct CameraView: View {
             .padding(.top, 10)
             .animation(.easeInOut(duration: 0.2), value: camera.toast)
 
+            if camera.activeLens == nil && !camera.noWorkingCamera {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("Starting camera…").font(.footnote).foregroundColor(.secondary)
+                }
+            }
+
             if camera.noWorkingCamera {
                 VStack(spacing: 12) {
                     Text("No working camera selected")

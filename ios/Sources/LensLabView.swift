@@ -26,6 +26,17 @@ struct LensLabView: View {
                         Text("Point your phone at something bright. Each lens is tried from best quality down to the safest mode, and the best mode that shows a picture is kept. If the preview looks wrong for a mode the test passed, pick another mode by hand.")
                     }
 
+                    if camera.mainLensMissing {
+                        Section {
+                            Label {
+                                Text("iOS isn't giving apps access to the main (1×) lens on this phone, so it can't be tested. In the camera, 1× and up to 3× are made by zooming the Ultra Wide.")
+                                    .font(.footnote)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
+                            }
+                        }
+                    }
+
                     Section("Lenses") {
                         ForEach(camera.hardwareLenses) { lens in
                             Button {

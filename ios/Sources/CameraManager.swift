@@ -30,8 +30,14 @@ final class CameraManager: NSObject, ObservableObject {
 
     let session = AVCaptureSession()
     let store: LensStore
-    let hardwareLenses: [LensKind]
-    let bases: [LensKind: CGFloat]
+    @Published private(set) var hardwareLenses: [LensKind] = []
+    @Published private(set) var ready = false
+    private(set) var bases: [LensKind: CGFloat] = [.ultraWide: 0.5, .wide: 1, .telephoto: 3, .front: 1]
+    private var devices: [LensKind: AVCaptureDevice] = [:]
+    private var wantsStart = false
+
+    /// True when iOS doesn't offer the main (1×) lens to apps at all.
+    var mainLensMissing: Bool { ready && !hardwareLenses.contains(.wide) }
 
     // MARK: Session-queue state
     private let sessionQueue = DispatchQueue(label: "brokenlens.session")
@@ -70,9 +76,24 @@ final class CameraManager: NSObject, ObservableObject {
 
     init(store: LensStore) {
         self.store = store
-        self.hardwareLenses = LensKind.allCases.filter { $0.device() != nil }
-        self.bases = LensKind.computeBases()
         super.init()
+
+        // Looking cameras up can be slow on a phone with a damaged lens,
+        // so do it once, off the main thread, and reuse the results.
+        sessionQueue.async {
+            var found: [LensKind: AVCaptureDevice] = [:]
+            for lens in LensKind.allCases {
+                if let device = lens.device() { found[lens] = device }
+            }
+            let bases = LensKind.computeBases()
+            self.devices = found
+            DispatchQueue.main.async {
+                self.bases = bases
+                self.hardwareLenses = LensKind.allCases.filter { found[$0] != nil }
+                self.ready = true
+                if self.wantsStart { self.start() }
+            }
+        }
 
         let center = NotificationCenter.default
         center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] _ in
@@ -154,6 +175,10 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Public controls (main thread)
 
     func start() {
+        guard ready else {
+            wantsStart = true
+            return
+        }
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         authorization = status
         switch status {
@@ -226,7 +251,10 @@ final class CameraManager: NSObject, ObservableObject {
 
     func attach(_ layer: AVCaptureVideoPreviewLayer) {
         previewLayer = layer
-        if let lens = activeLens { refreshRotation(for: lens) }
+        if let lens = activeLens {
+            refreshRotation(for: lens)
+            applyPreviewStabilization()
+        }
     }
 
     func focus(at devicePoint: CGPoint) {
@@ -315,6 +343,7 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Applying plans
 
     func applyCurrentPlan() {
+        guard ready else { return }
         let range = zoomRange
         zoom = min(max(zoom, range.lowerBound), range.upperBound)
         guard let plan = currentPlan() else {
@@ -396,7 +425,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func configure(_ plan: CapturePlan) -> Bool {
-        guard let device = plan.lens.device() else { return false }
+        guard let device = devices[plan.lens] else { return false }
 
         session.beginConfiguration()
         if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
@@ -413,7 +442,10 @@ final class CameraManager: NSObject, ObservableObject {
 
         do {
             try device.lockForConfiguration()
-            if let format = Self.pickFormat(device, plan.profile.resolution) {
+            // When the Ultra Wide has to stand in for the missing main lens (1×–3×),
+            // give it a full-sensor preview stream so the zoomed-in view stays sharp.
+            let maxPreviewWidth: Int32 = plan.lens == .ultraWide && devices[.wide] == nil ? 4032 : 2016
+            if let format = Self.pickFormat(device, plan.profile.resolution, maxPreviewWidth: maxPreviewWidth) {
                 device.activeFormat = format
             }
             switch plan.profile.focus {
@@ -473,7 +505,8 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// Picks the sensor mode for a profile: biggest photos for "max",
     /// or a light 1080p/720p mode for the safer profiles.
-    static func pickFormat(_ device: AVCaptureDevice, _ resolution: CaptureProfile.Resolution) -> AVCaptureDevice.Format? {
+    static func pickFormat(_ device: AVCaptureDevice, _ resolution: CaptureProfile.Resolution,
+                           maxPreviewWidth: Int32 = 2016) -> AVCaptureDevice.Format? {
         let candidates = device.formats.filter { format in
             CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                 && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 29 }
@@ -493,7 +526,7 @@ final class CameraManager: NSObject, ObservableObject {
             let all = fourByThree.isEmpty ? candidates : fourByThree
             // Same photo quality, but a lighter live preview stream (≤ ~2K wide) when possible.
             let bestPhoto = all.map(photoArea).max() ?? 0
-            let light = all.filter { dims($0).width <= 2016 && Double(photoArea($0)) >= Double(bestPhoto) * 0.95 }
+            let light = all.filter { dims($0).width <= maxPreviewWidth && Double(photoArea($0)) >= Double(bestPhoto) * 0.95 }
             let pool = light.isEmpty ? all : light
             return pool.max { a, b in
                 if photoArea(a) != photoArea(b) { return photoArea(a) < photoArea(b) }
@@ -525,14 +558,23 @@ final class CameraManager: NSObject, ObservableObject {
                 previewAspect = aspect
                 flashSupported = flash
                 refreshRotation(for: plan.lens)
+                applyPreviewStabilization()
             } else if autoFallback {
                 handleFailure(lens: plan.lens, profile: plan.profile)
             }
         }
     }
 
+    /// Smooths hand shake in the live view, like Apple's Camera app does.
+    private func applyPreviewStabilization() {
+        guard let lens = activeLens, let device = devices[lens],
+              let connection = previewLayer?.connection, connection.isVideoStabilizationSupported,
+              device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized) else { return }
+        connection.preferredVideoStabilizationMode = .previewOptimized
+    }
+
     private func refreshRotation(for lens: LensKind) {
-        guard let device = lens.device() else { return }
+        guard let device = devices[lens] else { return }
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         rotationCoordinator = coordinator
         previewObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coord, _ in
