@@ -432,6 +432,14 @@ final class CameraManager: NSObject, ObservableObject {
                 device.exposureMode = .continuousAutoExposure
             }
             device.videoZoomFactor = clampZoom(device, plan.deviceZoom)
+            // Steady preview: 30 fps, never dropping below 24 fps in dim light.
+            let ranges = device.activeFormat.videoSupportedFrameRateRanges
+            if ranges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            }
+            if ranges.contains(where: { $0.minFrameRate <= 24 && $0.maxFrameRate >= 24 }) {
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
+            }
             device.unlockForConfiguration()
         } catch {
             session.commitConfiguration()
@@ -489,7 +497,9 @@ final class CameraManager: NSObject, ObservableObject {
             let pool = light.isEmpty ? all : light
             return pool.max { a, b in
                 if photoArea(a) != photoArea(b) { return photoArea(a) < photoArea(b) }
-                return videoArea(a) > videoArea(b) // same photo size: prefer the lighter sensor mode
+                // Same photo size: prefer the sharpest preview stream within the ≤2K pool
+                // (picking the smallest one gave a tiny, blurry 640×480-style preview).
+                return videoArea(a) < videoArea(b)
             }
         case .p1080, .p720:
             let width: Int32 = resolution == .p1080 ? 1920 : 1280
