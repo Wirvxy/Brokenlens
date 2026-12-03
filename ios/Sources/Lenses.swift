@@ -81,10 +81,36 @@ enum LensKind: String, CaseIterable, Identifiable {
     }
 }
 
+/// The modes, in Apple's order.
 enum CaptureMode: String, CaseIterable, Identifiable {
+    case timelapse = "TIME-LAPSE"
+    case slomo = "SLO-MO"
+    case cinematic = "CINEMATIC"
     case video = "VIDEO"
     case photo = "PHOTO"
+    case portrait = "PORTRAIT"
+    case pano = "PANO"
+
     var id: String { rawValue }
+
+    /// How the camera session has to be built for this mode.
+    enum Pipeline: Equatable { case photo, movie, timelapse, pano }
+
+    var pipeline: Pipeline {
+        switch self {
+        case .photo, .portrait: return .photo
+        case .video, .slomo, .cinematic: return .movie
+        case .timelapse: return .timelapse
+        case .pano: return .pano
+        }
+    }
+
+    /// Records a video (red shutter, 16:9 viewfinder, video light).
+    var isVideo: Bool { pipeline == .movie || pipeline == .timelapse }
+    /// Can take still photos (the shutter, or the small button while filming).
+    var usesPhotoOutput: Bool { self == .photo || self == .portrait || self == .video || self == .cinematic }
+    var recordsSound: Bool { pipeline == .movie }
+    var hasSelfTimer: Bool { pipeline == .photo }
 }
 
 enum PhotoAspect: String, CaseIterable {
@@ -191,6 +217,8 @@ final class LensStore: ObservableObject {
     @Published var videoResolution: VideoResolution { didSet { save(videoResolution.rawValue, "videoResolution") } }
     @Published var videoFPS: Int { didSet { save(videoFPS, "videoFPS") } }
     @Published var photoAspect: PhotoAspect { didSet { save(photoAspect.rawValue, "photoAspect") } }
+    @Published var sloMoFPS: Int { didSet { save(sloMoFPS, "sloMoFPS") } }
+    @Published var enhancedStabilization: Bool { didSet { save(enhancedStabilization, "enhancedStabilization") } }
     /// Self-timer in seconds (0 = off). Not remembered between launches, like Apple's Camera.
     @Published var photoTimer = 0
 
@@ -208,6 +236,8 @@ final class LensStore: ObservableObject {
         videoResolution = VideoResolution(rawValue: defaults.string(forKey: "videoResolution") ?? "") ?? .hd
         videoFPS = defaults.object(forKey: "videoFPS") as? Int ?? 30
         photoAspect = PhotoAspect(rawValue: defaults.string(forKey: "photoAspect") ?? "") ?? .fourThree
+        sloMoFPS = defaults.object(forKey: "sloMoFPS") as? Int ?? 240
+        enhancedStabilization = defaults.bool(forKey: "enhancedStabilization")
     }
 
     private func save(_ value: Any, _ key: String) {

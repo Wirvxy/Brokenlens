@@ -1,6 +1,26 @@
 import AVFoundation
 import QuartzCore
 
+/// The session has one live-frame output; this hands its frames to whoever needs them right now
+/// (Lens Lab checker, time-lapse recorder or panorama builder) and drops them otherwise.
+final class FrameRouter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let lock = NSLock()
+    private var target: AVCaptureVideoDataOutputSampleBufferDelegate?
+
+    func route(to target: AVCaptureVideoDataOutputSampleBufferDelegate?) {
+        lock.lock()
+        self.target = target
+        lock.unlock()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        lock.lock()
+        let target = self.target
+        lock.unlock()
+        target?.captureOutput?(output, didOutput: sampleBuffer, from: connection)
+    }
+}
+
 /// Watches the live frames to tell whether a lens is really producing a picture
 /// (frames keep arriving and are not pure black).
 final class FrameMonitor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {

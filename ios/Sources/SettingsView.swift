@@ -24,10 +24,22 @@ struct SettingsView: View {
                         Text("60 fps").tag(60)
                     }
                     Toggle("HDR Video", isOn: $store.hdrVideo)
+                    Toggle("Enhanced Stabilization", isOn: $store.enhancedStabilization)
                 } header: {
                     Text("Video")
                 } footer: {
-                    Text("HDR records 10-bit HDR (HLG) video. If a lens can't do what you picked, the closest setting is used and the camera tells you.")
+                    Text("HDR records 10-bit HDR (HLG) video. Enhanced Stabilization is steadier but crops in and needs more power. If a lens can't do what you picked, the closest setting is used and the camera tells you.")
+                }
+
+                Section {
+                    Picker("Slo-mo", selection: $store.sloMoFPS) {
+                        Text("1080p at 120 fps").tag(120)
+                        Text("1080p at 240 fps").tag(240)
+                    }
+                } header: {
+                    Text("Slo-mo")
+                } footer: {
+                    Text("If a lens can't film that fast, the fastest speed it can do is used.")
                 }
 
                 Section {

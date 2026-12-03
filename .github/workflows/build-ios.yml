@@ -16,6 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The newest Xcode has the iOS 26 SDK, which turns on Liquid Glass.
+      - name: Use the newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE "beta|release_candidate|_rc" | sort -V | tail -n 1)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          echo "::notice::$(xcodebuild -version | tr '\n' ' ')"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
