@@ -1,4 +1,6 @@
 import AVFoundation
+import ImageIO
+import Observation
 import Photos
 import UIKit
 
@@ -8,33 +10,59 @@ struct CapturePlan: Equatable {
     let profile: CaptureProfile
     let deviceZoom: CGFloat
     let mirror: Bool
+    let mode: CaptureMode
+    let video: VideoSpec
+    /// The Ultra Wide stands in for the missing main lens: run it in its sharpest sensor mode.
+    let sharpCrop: Bool
+    let audio: Bool
+    /// Lens Lab only: attach the frame checker.
+    let monitor: Bool
+    let torch: AVCaptureDevice.TorchMode
+
+    /// True when only zoom / torch differ, which can change without rebuilding the session.
+    func sameSetup(as other: CapturePlan) -> Bool {
+        lens == other.lens && profile == other.profile && mirror == other.mirror
+            && mode == other.mode && (mode == .photo || video == other.video)
+            && sharpCrop == other.sharpCrop && audio == other.audio && monitor == other.monitor
+    }
 }
 
-final class CameraManager: NSObject, ObservableObject {
-    // MARK: Published UI state (main thread only)
-    @Published private(set) var authorization: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
-    @Published private(set) var activeLens: LensKind?
-    @Published private(set) var activeProfile: CaptureProfile?
-    @Published private(set) var zoom: CGFloat = 1
-    @Published private(set) var isFront = false
-    @Published private(set) var flashSupported = false
-    @Published private(set) var previewAspect: CGFloat = 3.0 / 4.0
-    @Published private(set) var thumbnail: UIImage?
-    @Published private(set) var toast: String?
-    @Published private(set) var blink = false
-    @Published private(set) var isLive = false
-    @Published private(set) var noWorkingCamera = false
-    @Published var flashMode: AVCaptureDevice.FlashMode = .auto
-    @Published var statusLine = ""
-    @Published private(set) var infoLine = ""
+/// Runs the capture session. UI state is observed per property (@Observable), so a
+/// zoom change only redraws the zoom buttons, not the whole screen.
+@Observable
+final class CameraManager {
+    // MARK: UI state (main thread only)
+    private(set) var authorization: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    private(set) var ready = false
+    private(set) var hardwareLenses: [LensKind] = []
+    private(set) var bases: [LensKind: CGFloat] = [.ultraWide: 0.5, .wide: 1, .telephoto: 3, .front: 1]
+    private(set) var activeLens: LensKind?
+    private(set) var activeProfile: CaptureProfile?
+    private(set) var activeVideo: VideoSpec?
+    private(set) var mode: CaptureMode = .photo
+    private(set) var zoom: CGFloat = 1
+    private(set) var isFront = false
+    private(set) var previewAspect: CGFloat = 3.0 / 4.0
+    private(set) var flashSupported = false
+    private(set) var torchSupported = false
+    var flashMode: AVCaptureDevice.FlashMode = .auto
+    private(set) var torchMode: AVCaptureDevice.TorchMode = .off
+    private(set) var exposureBias: Float = 0
+    private(set) var aeafLocked = false
+    private(set) var switching = false
+    private(set) var isRecording = false
+    private(set) var recordingStarted: Date?
+    private(set) var countdown: Int?
+    private(set) var thumbnail: UIImage?
+    private(set) var toast: String?
+    private(set) var blink = false
+    private(set) var noWorkingCamera = false
+    private(set) var labActive = false
+    private(set) var infoLine = ""
+    var statusLine = ""
 
     let session = AVCaptureSession()
     let store: LensStore
-    @Published private(set) var hardwareLenses: [LensKind] = []
-    @Published private(set) var ready = false
-    private(set) var bases: [LensKind: CGFloat] = [.ultraWide: 0.5, .wide: 1, .telephoto: 3, .front: 1]
-    private var devices: [LensKind: AVCaptureDevice] = [:]
-    private var wantsStart = false
 
     /// True when iOS doesn't offer the main (1×) lens to apps at all.
     var mainLensMissing: Bool { ready && !hardwareLenses.contains(.wide) }
@@ -43,40 +71,52 @@ final class CameraManager: NSObject, ObservableObject {
     private let sessionQueue = DispatchQueue(label: "brokenlens.session")
     private let frameQueue = DispatchQueue(label: "brokenlens.frames")
     private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let monitor = FrameMonitor()
-    private var deviceInput: AVCaptureDeviceInput?
-    private var configuredPlan: CapturePlan?
-    private var outputsReady = false
-    private var captureDelegates: [Int64: PhotoCaptureDelegate] = [:]
-
     private let generationLock = NSLock()
-    private var generation = 0
+    @ObservationIgnored private var devices: [LensKind: AVCaptureDevice] = [:]
+    @ObservationIgnored private var deviceInput: AVCaptureDeviceInput?
+    @ObservationIgnored private var audioInput: AVCaptureDeviceInput?
+    @ObservationIgnored private var configuredPlan: CapturePlan?
+    @ObservationIgnored private var sessionBias: Float = 0
+    @ObservationIgnored private var captureDelegates: [Int64: PhotoCaptureDelegate] = [:]
+    @ObservationIgnored private var movieDelegate: MovieRecordingDelegate?
+    @ObservationIgnored private var generation = 0
 
-    // MARK: Main-thread state
-    private var autoFallback = true
-    private var labActive = false
-    private var configuredAt: Date?
-    private var lastShotAt = Date.distantPast
-    private var interrupted = false
-    private var pinchBase: CGFloat = 1
-    private var pinching = false
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
-    private var previewObservation: NSKeyValueObservation?
-    private var watchdog: Timer?
-    private var toastWork: DispatchWorkItem?
-    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    // MARK: Main-thread helpers
+    @ObservationIgnored private var appliedPlan: CapturePlan?
+    @ObservationIgnored private var wantsStart = false
+    @ObservationIgnored private var autoFallback = true
+    @ObservationIgnored private var pinchBase: CGFloat = 1
+    @ObservationIgnored private var pinching = false
+    @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    @ObservationIgnored private var previewObservation: NSKeyValueObservation?
+    @ObservationIgnored private var toastWork: DispatchWorkItem?
+    @ObservationIgnored private var countdownTask: Task<Void, Never>?
+    @ObservationIgnored private weak var previewLayer: AVCaptureVideoPreviewLayer?
+
+    private struct Configured {
+        let aspect: CGFloat
+        let flash: Bool
+        let torch: Bool
+        let video: VideoSpec?
+        let info: String
+    }
 
     private enum Outcome {
         case skipped
-        case zoomOnly
-        case restarted
-        case configured(ok: Bool, aspect: CGFloat, flash: Bool, info: String)
+        case fast
+        case configured(Configured)
+        case failed
     }
 
     init(store: LensStore) {
         self.store = store
-        super.init()
+
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(monitor, queue: frameQueue)
 
         // Looking cameras up can be slow on a phone with a damaged lens,
         // so do it once, off the main thread, and reuse the results.
@@ -96,14 +136,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         let center = NotificationCenter.default
-        center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] _ in
-            self?.interrupted = true
-        }
-        center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main) { [weak self] _ in
-            self?.interrupted = false
-            self?.monitor.reset()
-            self?.configuredAt = Date()
-        }
         center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
@@ -130,25 +162,29 @@ final class CameraManager: NSObject, ObservableObject {
         let usable = usableBackLenses
         guard let low = usable.first.map(base), let high = usable.last.map(base) else { return 1...1 }
         let top: CGFloat = usable.contains(.telephoto) ? 15 : min(15, high * 10)
+        // A lens can't be swapped mid-recording, so stay on the one that's filming.
+        if isRecording, let active = activeLens, active.isBack {
+            let floor = base(active)
+            return floor...max(floor, top)
+        }
         return low...max(low, top)
     }
 
-    /// The round buttons (.5, 1, 3) — shown even if a lens is broken, as long as
-    /// another lens can cover that zoom.
+    /// The round buttons (.5, 1, 3): 1× is always offered, even when another lens has to make it.
     var zoomPresets: [CGFloat] {
         guard !isFront else { return [] }
         let range = zoomRange
         var presets = Set(hardwareLenses.filter(\.isBack).map(base))
-        presets.insert(1) // 1× is always offered, even if another lens has to cover it
+        presets.insert(1)
         return presets.filter { range.contains($0) }.sorted()
     }
 
-    /// e.g. "1× via Ultra Wide" when the main lens is off.
+    /// e.g. "using Ultra Wide" when the main lens can't be used.
     var servingNote: String? {
         guard !isFront, let active = activeLens else { return nil }
         let natural = hardwareLenses.filter(\.isBack).sorted { base($0) < base($1) }.last { base($0) <= zoom + 0.01 }
         guard let natural, natural != active else { return nil }
-        return "using \(active.name)"
+        return "using the \(active.name)"
     }
 
     private func backLens(for zoom: CGFloat) -> LensKind? {
@@ -156,20 +192,32 @@ final class CameraManager: NSObject, ObservableObject {
         return usable.last { base($0) <= zoom + 0.01 } ?? usable.first
     }
 
+    private var requestedVideo: VideoSpec {
+        VideoSpec(resolution: store.videoResolution, fps: store.videoFPS, hdr: store.hdrVideo)
+    }
+
     private func currentPlan() -> CapturePlan? {
+        let planMode: CaptureMode = labActive ? .photo : mode
+        let audio = planMode == .video && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let torch: AVCaptureDevice.TorchMode = planMode == .video ? torchMode : .off
         if isFront {
             guard hardwareLenses.contains(.front), let profile = store.profile(for: .front) else { return nil }
-            return CapturePlan(lens: .front, profile: profile, deviceZoom: zoom, mirror: store.mirrorFront)
+            return CapturePlan(lens: .front, profile: profile, deviceZoom: zoom, mirror: store.mirrorFront,
+                               mode: planMode, video: requestedVideo, sharpCrop: false, audio: audio,
+                               monitor: labActive, torch: .off)
         }
         guard var lens = backLens(for: zoom) else { return nil }
-        // While pinching in, keep the current lens (digital zoom) so the preview
-        // doesn't freeze mid-gesture; the lens switch happens when the fingers lift.
-        if pinching, let active = activeLens, active.isBack,
+        // While pinching in (or filming), keep the current lens and zoom digitally so the
+        // preview never freezes mid-gesture; the lens switch happens when the fingers lift.
+        if pinching || isRecording, let active = activeLens, active.isBack,
            usableBackLenses.contains(active), zoom >= base(active) - 0.01 {
             lens = active
         }
         guard let profile = store.profile(for: lens) else { return nil }
-        return CapturePlan(lens: lens, profile: profile, deviceZoom: zoom / base(lens), mirror: false)
+        return CapturePlan(lens: lens, profile: profile, deviceZoom: zoom / base(lens), mirror: false,
+                           mode: planMode, video: requestedVideo,
+                           sharpCrop: lens == .ultraWide && !hardwareLenses.contains(.wide),
+                           audio: audio, monitor: labActive, torch: torch)
     }
 
     // MARK: - Public controls (main thread)
@@ -183,12 +231,7 @@ final class CameraManager: NSObject, ObservableObject {
         authorization = status
         switch status {
         case .authorized:
-            startWatchdog()
-            if labActive {
-                sessionQueue.async { if !self.session.isRunning { self.session.startRunning() } }
-            } else {
-                applyCurrentPlan()
-            }
+            applyCurrentPlan()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { _ in
                 DispatchQueue.main.async { self.start() }
@@ -199,18 +242,44 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func stop() {
-        watchdog?.invalidate()
-        watchdog = nil
-        configuredAt = nil
+        cancelCountdown()
         sessionQueue.async {
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
             if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
-    func setZoom(_ value: CGFloat) {
-        let range = zoomRange
-        zoom = min(max(value, range.lowerBound), range.upperBound)
+    func setMode(_ newMode: CaptureMode) {
+        guard newMode != mode, !isRecording, !labActive else { return }
+        cancelCountdown()
+        mode = newMode
+        if newMode == .video, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                DispatchQueue.main.async { self.applyCurrentPlan() }
+            }
+        }
         applyCurrentPlan()
+    }
+
+    /// Swipe on the viewfinder: right = the mode on the left (VIDEO), left = the mode on the right.
+    func swipeMode(towardsRight: Bool) {
+        let modes = CaptureMode.allCases
+        guard let index = modes.firstIndex(of: mode) else { return }
+        let next = towardsRight ? index - 1 : index + 1
+        if modes.indices.contains(next) { setMode(modes[next]) }
+    }
+
+    /// Settings that need a new sensor mode (video format, mirroring…) changed.
+    func settingsChanged() {
+        guard !labActive else { return }
+        applyCurrentPlan()
+    }
+
+    func setZoom(_ value: CGFloat, animated: Bool = false) {
+        let range = zoomRange
+        let clamped = min(max(value, range.lowerBound), range.upperBound)
+        if clamped != zoom { zoom = clamped }
+        applyCurrentPlan(ramp: animated)
     }
 
     func pinch(scale: CGFloat, state: UIGestureRecognizer.State) {
@@ -229,18 +298,26 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func flip() {
+        guard !isRecording else { return }
         if !isFront {
             guard hardwareLenses.contains(.front), store.profile(for: .front) != nil else {
                 showToast("Front camera is off · turn it on in Lens Lab")
                 return
             }
         }
+        cancelCountdown()
         isFront.toggle()
         zoom = 1
         applyCurrentPlan()
     }
 
     func cycleFlash() {
+        if mode == .video {
+            torchMode = torchMode == .on ? .off : .on
+            showToast(torchMode == .on ? "Light On" : "Light Off")
+            applyCurrentPlan()
+            return
+        }
         switch flashMode {
         case .auto: flashMode = .on
         case .on: flashMode = .off
@@ -249,18 +326,47 @@ final class CameraManager: NSObject, ObservableObject {
         showToast(flashMode == .auto ? "Flash Auto" : flashMode == .on ? "Flash On" : "Flash Off")
     }
 
-    func attach(_ layer: AVCaptureVideoPreviewLayer) {
-        previewLayer = layer
-        if let lens = activeLens {
-            refreshRotation(for: lens)
-            applyPreviewStabilization()
+    func setExposureBias(_ value: Float) {
+        let clamped = min(max(value, -2), 2)
+        guard clamped != exposureBias else { return }
+        exposureBias = clamped
+        sessionQueue.async {
+            self.sessionBias = clamped
+            guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
+            device.setExposureTargetBias(min(max(clamped, device.minExposureTargetBias), device.maxExposureTargetBias),
+                                         completionHandler: nil)
+            device.unlockForConfiguration()
         }
     }
 
+    func attach(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        if let lens = activeLens { refreshRotation(for: lens) }
+        sessionQueue.async {
+            guard let plan = self.configuredPlan, let device = self.deviceInput?.device else { return }
+            self.session.beginConfiguration()
+            self.applyPreviewStabilization(mode: plan.mode, device: device)
+            self.session.commitConfiguration()
+        }
+    }
+
+    /// Tap: focus and expose there, then go back to automatic when the scene changes.
     func focus(at devicePoint: CGPoint) {
+        aeafLocked = false
+        setPointOfInterest(devicePoint, followScene: true)
+    }
+
+    /// Long press: AE/AF LOCK — focus and exposure stay put until the next tap.
+    func lockFocusAndExposure(at devicePoint: CGPoint) {
+        aeafLocked = true
+        setPointOfInterest(devicePoint, followScene: false)
+    }
+
+    private func setPointOfInterest(_ devicePoint: CGPoint, followScene: Bool) {
         let lockedFocus = activeProfile?.focus == .locked
         sessionQueue.async {
             guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
+            // .autoFocus / .autoExpose adjust once and then hold (lock) by themselves.
             if !lockedFocus, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
                 device.focusPointOfInterest = devicePoint
                 device.focusMode = .autoFocus
@@ -269,12 +375,13 @@ final class CameraManager: NSObject, ObservableObject {
                 device.exposurePointOfInterest = devicePoint
                 device.exposureMode = .autoExpose
             }
-            device.isSubjectAreaChangeMonitoringEnabled = true
+            device.isSubjectAreaChangeMonitoringEnabled = followScene
             device.unlockForConfiguration()
         }
     }
 
     private func resetFocusToContinuous() {
+        guard !aeafLocked else { return }
         let autoFocus = activeProfile?.focus == .auto
         sessionQueue.async {
             guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
@@ -292,16 +399,66 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Shutter
+
+    /// Shutter button, volume buttons and the self-timer all come through here.
+    func shutterPressed() {
+        if countdown != nil {
+            cancelCountdown()
+            return
+        }
+        if isRecording {
+            stopRecording()
+            return
+        }
+        guard activeLens != nil, !labActive else { return }
+        let delay = mode == .photo ? store.photoTimer : 0
+        if delay > 0 {
+            runCountdown(delay)
+        } else {
+            fireShutter()
+        }
+    }
+
+    private func fireShutter() {
+        if mode == .video {
+            startRecording()
+        } else {
+            capture()
+        }
+    }
+
+    private func runCountdown(_ seconds: Int) {
+        countdownTask?.cancel()
+        countdownTask = Task { @MainActor [weak self] in
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                self?.countdown = remaining
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            self?.countdown = nil
+            self?.fireShutter()
+        }
+    }
+
+    func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        if countdown != nil { countdown = nil }
+    }
+
     // MARK: - Lens Lab hooks
 
     func labOpened() {
+        cancelCountdown()
         labActive = true
         autoFallback = false
-        configuredAt = nil
         statusLine = ""
+        applyCurrentPlan() // photo mode with the frame checker attached
     }
 
     func labClosed() {
+        guard labActive else { return }
         labActive = false
         autoFallback = true
         isFront = false
@@ -309,20 +466,30 @@ final class CameraManager: NSObject, ObservableObject {
         applyCurrentPlan()
     }
 
+    /// For the Lens Lab's live dot: frames are arriving and aren't black.
+    func pictureIsLive() -> Bool {
+        let s = monitor.snapshot()
+        return s.sinceLastFrame < 1.0 && s.sinceLastBright < 2.0
+    }
+
     /// Opens one lens in one mode and checks that a real picture comes out.
     @MainActor
     func test(lens: LensKind, profile: CaptureProfile) async -> Bool {
+        guard labActive else { return false }
         let plan = CapturePlan(lens: lens, profile: profile, deviceZoom: 1,
-                               mirror: lens == .front && store.mirrorFront)
+                               mirror: lens == .front && store.mirrorFront,
+                               mode: .photo, video: requestedVideo,
+                               sharpCrop: lens == .ultraWide && !hardwareLenses.contains(.wide),
+                               audio: false, monitor: true, torch: .off)
         statusLine = "Opening \(lens.name) · \(profile.name)…"
         let gen = nextGeneration()
         let outcome: Outcome = await withCheckedContinuation { continuation in
             sessionQueue.async {
-                continuation.resume(returning: self.execute(plan, generation: gen))
+                continuation.resume(returning: self.execute(plan, generation: gen, ramp: false))
             }
         }
-        didExecute(plan, outcome)
-        if case .configured(let ok, _, _, _) = outcome, !ok {
+        didExecute(plan, outcome, generation: gen)
+        if case .failed = outcome {
             statusLine = "✗ \(lens.name) · \(profile.name): couldn't open"
             return false
         }
@@ -330,6 +497,7 @@ final class CameraManager: NSObject, ObservableObject {
         let started = Date()
         while Date().timeIntervalSince(started) < 5 {
             try? await Task.sleep(nanoseconds: 250_000_000)
+            guard labActive else { return false }
             let s = monitor.snapshot()
             if s.frames >= 10 && s.brightSamples >= 3 {
                 statusLine = "✓ \(lens.name) · \(profile.name) works"
@@ -342,19 +510,22 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - Applying plans
 
-    func applyCurrentPlan() {
-        guard ready else { return }
+    func applyCurrentPlan(ramp: Bool = false) {
+        guard ready, authorization == .authorized else { return }
         let range = zoomRange
-        zoom = min(max(zoom, range.lowerBound), range.upperBound)
+        let clamped = min(max(zoom, range.lowerBound), range.upperBound)
+        if clamped != zoom { zoom = clamped }
         guard let plan = currentPlan() else {
-            noWorkingCamera = true
+            if !noWorkingCamera { noWorkingCamera = true }
             return
         }
-        noWorkingCamera = false
+        if noWorkingCamera { noWorkingCamera = false }
+        // Rebuilding the session takes a moment: blur the viewfinder meanwhile, like Apple does.
+        if !(appliedPlan?.sameSetup(as: plan) ?? false), !switching { switching = true }
         let gen = nextGeneration()
         sessionQueue.async {
-            let outcome = self.execute(plan, generation: gen)
-            DispatchQueue.main.async { self.didExecute(plan, outcome) }
+            let outcome = self.execute(plan, generation: gen, ramp: ramp)
+            DispatchQueue.main.async { self.didExecute(plan, outcome, generation: gen) }
         }
     }
 
@@ -372,82 +543,115 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     /// Runs on the session queue. Older requests are skipped so fast pinches don't pile up.
-    private func execute(_ plan: CapturePlan, generation gen: Int) -> Outcome {
+    private func execute(_ plan: CapturePlan, generation gen: Int, ramp: Bool) -> Outcome {
         guard gen == currentGeneration() else { return .skipped }
-        setupOutputsIfNeeded()
 
-        if let current = configuredPlan, let device = deviceInput?.device,
-           current.lens == plan.lens, current.profile == plan.profile, current.mirror == plan.mirror {
+        if let current = configuredPlan, current.sameSetup(as: plan), let device = deviceInput?.device {
             if (try? device.lockForConfiguration()) != nil {
-                device.videoZoomFactor = clampZoom(device, plan.deviceZoom)
+                let target = clampZoom(device, plan.deviceZoom)
+                if ramp, abs(device.videoZoomFactor - target) > 0.01 {
+                    device.ramp(toVideoZoomFactor: target, withRate: 6)
+                } else {
+                    if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                    device.videoZoomFactor = target
+                }
+                if device.hasTorch, device.torchMode != plan.torch, device.isTorchModeSupported(plan.torch) {
+                    device.torchMode = plan.torch
+                }
                 device.unlockForConfiguration()
             }
             configuredPlan = plan
-            if !session.isRunning {
-                monitor.reset()
-                session.startRunning()
-                return .restarted
-            }
-            return .zoomOnly
+            if !session.isRunning { session.startRunning() }
+            return .fast
         }
 
-        let ok = configure(plan)
-        configuredPlan = ok ? plan : nil
+        guard let result = configure(plan) else {
+            configuredPlan = nil
+            return .failed
+        }
+        configuredPlan = plan
         monitor.reset()
-        if ok && !session.isRunning { session.startRunning() }
-
-        var aspect: CGFloat = 3.0 / 4.0
-        var flash = false
-        var info = ""
-        if ok, let device = deviceInput?.device {
-            let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-            let w = CGFloat(dims.width), h = CGFloat(dims.height)
-            if w > 0, h > 0 { aspect = min(w, h) / max(w, h) }
-            flash = photoOutput.supportedFlashModes.contains(.on)
-            let frame = device.activeVideoMinFrameDuration.seconds
-            let fps = frame > 0 ? Int((1 / frame).rounded()) : 0
-            let photo = photoOutput.maxPhotoDimensions
-            info = "\(plan.lens.name) · \(plan.profile.name) · preview \(dims.width)×\(dims.height) @\(fps)fps · photo \(photo.width)×\(photo.height)"
-        }
-        return .configured(ok: ok, aspect: aspect, flash: flash, info: info)
+        if !session.isRunning { session.startRunning() }
+        return .configured(result)
     }
 
-    private func setupOutputsIfNeeded() {
-        guard !outputsReady else { return }
-        session.beginConfiguration()
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.setSampleBufferDelegate(monitor, queue: frameQueue)
-        if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-        session.commitConfiguration()
-        outputsReady = true
-    }
-
-    private func configure(_ plan: CapturePlan) -> Bool {
-        guard let device = devices[plan.lens] else { return false }
+    /// Everything goes into ONE begin/commit block, so the camera pipeline is rebuilt once.
+    private func configure(_ plan: CapturePlan) -> Configured? {
+        guard let device = devices[plan.lens] else { return nil }
 
         session.beginConfiguration()
-        if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
-        if let old = deviceInput {
-            session.removeInput(old)
-            deviceInput = nil
-        }
-        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-            session.commitConfiguration()
-            return false
-        }
-        session.addInput(input)
-        deviceInput = input
+        defer { session.commitConfiguration() }
 
+        if session.sessionPreset != .inputPriority, session.canSetSessionPreset(.inputPriority) {
+            session.sessionPreset = .inputPriority
+        }
+
+        // Camera input: only swapped when the lens really changes.
+        if deviceInput?.device != device {
+            if let old = deviceInput {
+                session.removeInput(old)
+                deviceInput = nil
+            }
+            guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return nil }
+            session.addInput(input)
+            deviceInput = input
+        }
+
+        // Microphone: only in video mode (otherwise iOS shows the orange dot for nothing).
+        if plan.audio {
+            if audioInput == nil, let mic = AVCaptureDevice.default(for: .audio),
+               let input = try? AVCaptureDeviceInput(device: mic), session.canAddInput(input) {
+                session.addInput(input)
+                audioInput = input
+            }
+        } else if let input = audioInput {
+            session.removeInput(input)
+            audioInput = nil
+        }
+
+        if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+        }
+        if plan.mode == .video {
+            if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+                session.addOutput(movieOutput)
+            }
+        } else if session.outputs.contains(movieOutput) {
+            session.removeOutput(movieOutput)
+        }
+        if plan.monitor {
+            if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) {
+                session.addOutput(videoOutput)
+            }
+        } else if session.outputs.contains(videoOutput) {
+            session.removeOutput(videoOutput)
+        }
+
+        var applied: VideoSpec?
         do {
             try device.lockForConfiguration()
-            // When the Ultra Wide has to stand in for the missing main lens (1×–3×),
-            // give it a full-sensor preview stream so the zoomed-in view stays sharp.
-            let maxPreviewWidth: Int32 = plan.lens == .ultraWide && devices[.wide] == nil ? 4032 : 2016
-            if let format = Self.pickFormat(device, plan.profile.resolution, maxPreviewWidth: maxPreviewWidth) {
-                device.activeFormat = format
+            defer { device.unlockForConfiguration() }
+
+            if plan.mode == .video {
+                if let choice = Self.pickVideoFormat(device, plan.video, sharpCrop: plan.sharpCrop) {
+                    device.activeFormat = choice.format
+                    applied = choice.spec
+                }
+            } else {
+                // When the Ultra Wide makes 1×–3× for the missing main lens, give it its
+                // full-sensor stream so the zoomed-in view stays sharp.
+                let maxPreviewWidth: Int32 = plan.sharpCrop ? 4032 : 2016
+                if let format = Self.pickFormat(device, plan.profile.resolution, maxPreviewWidth: maxPreviewWidth) {
+                    device.activeFormat = format
+                }
             }
+
+            let hdr = applied?.hdr ?? false
+            session.automaticallyConfiguresCaptureDeviceForWideColor = !hdr
+            if hdr, device.activeFormat.supportedColorSpaces.contains(.HLG_BT2020) {
+                device.activeColorSpace = .HLG_BT2020
+            }
+
             switch plan.profile.focus {
             case .auto:
                 if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -463,47 +667,141 @@ final class CameraManager: NSObject, ObservableObject {
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
+            device.isSubjectAreaChangeMonitoringEnabled = false
+            device.setExposureTargetBias(min(max(sessionBias, device.minExposureTargetBias), device.maxExposureTargetBias),
+                                         completionHandler: nil)
+            if device.isLowLightBoostSupported {
+                device.automaticallyEnablesLowLightBoostWhenAvailable = true
+            }
             device.videoZoomFactor = clampZoom(device, plan.deviceZoom)
-            // Steady preview: 30 fps, never dropping below 24 fps in dim light.
-            let ranges = device.activeFormat.videoSupportedFrameRateRanges
-            if ranges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-            }
-            if ranges.contains(where: { $0.minFrameRate <= 24 && $0.maxFrameRate >= 24 }) {
-                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
-            }
-            device.unlockForConfiguration()
-        } catch {
-            session.commitConfiguration()
-            return false
-        }
-        session.commitConfiguration()
 
-        // Photo output settings must match the format that is now active.
+            let ranges = device.activeFormat.videoSupportedFrameRateRanges
+            func supports(_ fps: Double) -> Bool { ranges.contains { $0.minFrameRate <= fps && fps <= $0.maxFrameRate } }
+            if let video = applied {
+                // Video: a fixed frame rate, like Apple's Camera.
+                if supports(Double(video.fps)) {
+                    let duration = CMTime(value: 1, timescale: CMTimeScale(video.fps))
+                    Self.setFrameDurations(device, fastest: duration, slowest: duration)
+                }
+            } else if supports(30) {
+                // Photo: steady 30 fps preview, never dropping below 24 fps in dim light.
+                let fastest = CMTime(value: 1, timescale: 30)
+                Self.setFrameDurations(device, fastest: fastest,
+                                       slowest: supports(24) ? CMTime(value: 1, timescale: 24) : fastest)
+            }
+
+            if device.hasTorch, device.isTorchModeSupported(plan.torch) {
+                device.torchMode = plan.torch
+            }
+        } catch {
+            return nil
+        }
+
+        // Photo output settings must match the sensor mode that is now active.
         photoOutput.maxPhotoQualityPrioritization = .quality
         let photoSizes = device.activeFormat.supportedMaxPhotoDimensions
-        if let largest = photoSizes.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
+        if session.outputs.contains(photoOutput),
+           let largest = photoSizes.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
             photoOutput.maxPhotoDimensions = largest
         }
-        if let connection = photoOutput.connection(with: .video), connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = plan.mirror
-        }
-        // Faster shutter: lets the next photo start while the last one is still processing.
+        // Faster shutter: the next photo can start while the last one is still processing.
         if photoOutput.isResponsiveCaptureSupported, !photoOutput.isResponsiveCaptureEnabled {
             photoOutput.isResponsiveCaptureEnabled = true
         }
         if photoOutput.isFastCapturePrioritizationSupported, !photoOutput.isFastCapturePrioritizationEnabled {
             photoOutput.isFastCapturePrioritizationEnabled = true
         }
-        return true
+        if let connection = photoOutput.connection(with: .video), connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = plan.mirror
+        }
+
+        var stabilization = "off"
+        if plan.mode == .video, let connection = movieOutput.connection(with: .video) {
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = plan.mirror
+            }
+            if connection.isVideoStabilizationSupported {
+                let format = device.activeFormat
+                let preferred: [AVCaptureVideoStabilizationMode] = [.cinematicExtended, .cinematic, .standard]
+                let modeToUse = preferred.first { format.isVideoStabilizationModeSupported($0) } ?? .auto
+                connection.preferredVideoStabilizationMode = modeToUse
+                stabilization = Self.name(of: modeToUse)
+            }
+            if movieOutput.availableVideoCodecTypes.contains(.hevc) {
+                movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+            }
+        }
+        applyPreviewStabilization(mode: plan.mode, device: device)
+
+        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let w = CGFloat(dims.width), h = CGFloat(dims.height)
+        let aspect = w > 0 && h > 0 ? min(w, h) / max(w, h) : 3.0 / 4.0
+        let frame = device.activeVideoMinFrameDuration.seconds
+        let fps = frame > 0 ? Int((1 / frame).rounded()) : 0
+        let info: String
+        if let video = applied {
+            info = "\(plan.lens.name) · video \(dims.width)×\(dims.height) @\(fps)fps\(video.hdr ? " HDR" : "") · stabilization \(stabilization)"
+        } else {
+            let photo = photoOutput.maxPhotoDimensions
+            info = "\(plan.lens.name) · \(plan.profile.name) · preview \(dims.width)×\(dims.height) @\(fps)fps · photo \(photo.width)×\(photo.height)"
+        }
+        return Configured(
+            aspect: aspect,
+            flash: photoOutput.supportedFlashModes.contains(.on),
+            torch: device.hasTorch && device.isTorchModeSupported(.on),
+            video: applied,
+            info: info
+        )
+    }
+
+    /// Video mode gets a steadied preview; photo mode gets the fastest, lag-free one.
+    /// Must run on the session queue.
+    private func applyPreviewStabilization(mode: CaptureMode, device: AVCaptureDevice) {
+        let target: AVCaptureVideoStabilizationMode =
+            mode == .video && device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized) ? .previewOptimized : .off
+        for connection in session.connections where connection.videoPreviewLayer != nil {
+            if connection.isVideoStabilizationSupported, connection.preferredVideoStabilizationMode != target {
+                connection.preferredVideoStabilizationMode = target
+            }
+        }
+    }
+
+    private static func name(of mode: AVCaptureVideoStabilizationMode) -> String {
+        switch mode {
+        case .cinematicExtended: return "extended"
+        case .cinematic: return "cinematic"
+        case .standard: return "standard"
+        case .off: return "off"
+        default: return "auto"
+        }
+    }
+
+    /// The fastest frame duration may never be longer than the slowest one, so set them in a safe order.
+    private static func setFrameDurations(_ device: AVCaptureDevice, fastest: CMTime, slowest: CMTime) {
+        if fastest > device.activeVideoMaxFrameDuration {
+            device.activeVideoMaxFrameDuration = slowest
+            device.activeVideoMinFrameDuration = fastest
+        } else {
+            device.activeVideoMinFrameDuration = fastest
+            device.activeVideoMaxFrameDuration = slowest
+        }
     }
 
     private func clampZoom(_ device: AVCaptureDevice, _ value: CGFloat) -> CGFloat {
         min(max(value, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
     }
 
-    /// Picks the sensor mode for a profile: biggest photos for "max",
+    private static func dimensions(_ format: AVCaptureDevice.Format) -> CMVideoDimensions {
+        CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+    }
+
+    private static func photoArea(_ format: AVCaptureDevice.Format) -> Int {
+        format.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+    }
+
+    /// Picks the sensor mode for a photo profile: biggest photos for "max",
     /// or a light 1080p/720p mode for the safer profiles.
     static func pickFormat(_ device: AVCaptureDevice, _ resolution: CaptureProfile.Resolution,
                            maxPreviewWidth: Int32 = 2016) -> AVCaptureDevice.Format? {
@@ -511,66 +809,105 @@ final class CameraManager: NSObject, ObservableObject {
             CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                 && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 29 }
         }
-        func dims(_ f: AVCaptureDevice.Format) -> CMVideoDimensions { CMVideoFormatDescriptionGetDimensions(f.formatDescription) }
-        func photoArea(_ f: AVCaptureDevice.Format) -> Int {
-            f.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
-        }
-        func videoArea(_ f: AVCaptureDevice.Format) -> Int { Int(dims(f).width) * Int(dims(f).height) }
+        func videoArea(_ f: AVCaptureDevice.Format) -> Int { Int(dimensions(f).width) * Int(dimensions(f).height) }
 
         switch resolution {
         case .max:
             let fourByThree = candidates.filter {
-                let d = dims($0)
+                let d = dimensions($0)
                 return d.height > 0 && abs(Double(d.width) / Double(d.height) - 4.0 / 3.0) < 0.01
             }
             let all = fourByThree.isEmpty ? candidates : fourByThree
-            // Same photo quality, but a lighter live preview stream (≤ ~2K wide) when possible.
             let bestPhoto = all.map(photoArea).max() ?? 0
-            let light = all.filter { dims($0).width <= maxPreviewWidth && Double(photoArea($0)) >= Double(bestPhoto) * 0.95 }
+            let light = all.filter { dimensions($0).width <= maxPreviewWidth && Double(photoArea($0)) >= Double(bestPhoto) * 0.95 }
             let pool = light.isEmpty ? all : light
             return pool.max { a, b in
                 if photoArea(a) != photoArea(b) { return photoArea(a) < photoArea(b) }
-                // Same photo size: prefer the sharpest preview stream within the ≤2K pool
-                // (picking the smallest one gave a tiny, blurry 640×480-style preview).
-                return videoArea(a) < videoArea(b)
+                return videoArea(a) < videoArea(b) // sharpest preview stream allowed
             }
         case .p1080, .p720:
             let width: Int32 = resolution == .p1080 ? 1920 : 1280
             let height: Int32 = resolution == .p1080 ? 1080 : 720
             return candidates
-                .filter { dims($0).width == width && dims($0).height == height }
+                .filter { dimensions($0).width == width && dimensions($0).height == height }
                 .max { photoArea($0) < photoArea($1) }
         }
     }
 
-    private func didExecute(_ plan: CapturePlan, _ outcome: Outcome) {
-        switch outcome {
-        case .skipped, .zoomOnly:
-            break
-        case .restarted:
-            configuredAt = Date()
-        case .configured(let ok, let aspect, let flash, let info):
-            if ok {
-                configuredAt = Date()
-                infoLine = info
-                activeLens = plan.lens
-                activeProfile = plan.profile
-                previewAspect = aspect
-                flashSupported = flash
-                refreshRotation(for: plan.lens)
-                applyPreviewStabilization()
-            } else if autoFallback {
-                handleFailure(lens: plan.lens, profile: plan.profile)
-            }
-        }
+    struct VideoChoice {
+        let format: AVCaptureDevice.Format
+        let spec: VideoSpec
     }
 
-    /// Smooths hand shake in the live view, like Apple's Camera app does.
-    private func applyPreviewStabilization() {
-        guard let lens = activeLens, let device = devices[lens],
-              let connection = previewLayer?.connection, connection.isVideoStabilizationSupported,
-              device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized) else { return }
-        connection.preferredVideoStabilizationMode = .previewOptimized
+    /// Picks the sensor mode for video. If the exact request isn't possible on this lens
+    /// (say 4K 60 HDR), it drops HDR, then the frame rate, then the resolution.
+    static func pickVideoFormat(_ device: AVCaptureDevice, _ spec: VideoSpec, sharpCrop: Bool) -> VideoChoice? {
+        let tenBit = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let eightBit: Set<FourCharCode> = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                           kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+        func subtype(_ f: AVCaptureDevice.Format) -> FourCharCode { CMFormatDescriptionGetMediaSubType(f.formatDescription) }
+        func maxFPS(_ f: AVCaptureDevice.Format) -> Double { f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0 }
+        func isHDR(_ f: AVCaptureDevice.Format) -> Bool {
+            subtype(f) == tenBit && f.supportedColorSpaces.contains(.HLG_BT2020)
+        }
+        // Higher is better. When the Ultra Wide makes 1×, prefer modes that read more of the
+        // sensor (higher upscale threshold) so 2× digital zoom stays sharp.
+        func rank(_ f: AVCaptureDevice.Format) -> (Double, Int, Int, Int) {
+            let upscale = sharpCrop ? Double(f.videoZoomFactorUpscaleThreshold) : 0
+            let steady = f.isVideoStabilizationModeSupported(.cinematicExtended) ? 1 : 0
+            let videoRange = subtype(f) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || subtype(f) == tenBit ? 1 : 0
+            return (upscale, steady, photoArea(f), videoRange)
+        }
+
+        var attempts: [VideoSpec] = [spec]
+        if spec.hdr { attempts.append(VideoSpec(resolution: spec.resolution, fps: spec.fps, hdr: false)) }
+        if spec.fps > 30 {
+            attempts.append(VideoSpec(resolution: spec.resolution, fps: 30, hdr: spec.hdr))
+            attempts.append(VideoSpec(resolution: spec.resolution, fps: 30, hdr: false))
+        }
+        if spec.resolution != .hd {
+            attempts.append(VideoSpec(resolution: .hd, fps: min(spec.fps, 30), hdr: false))
+        }
+
+        for attempt in attempts {
+            let matches = device.formats.filter { f in
+                let d = dimensions(f)
+                return d.width == attempt.resolution.width && d.height == attempt.resolution.height
+                    && maxFPS(f) >= Double(attempt.fps) - 0.5
+                    && (attempt.hdr ? isHDR(f) : eightBit.contains(subtype(f)))
+            }
+            if let best = matches.max(by: { rank($0) < rank($1) }) {
+                return VideoChoice(format: best, spec: attempt)
+            }
+        }
+        return nil
+    }
+
+    private func didExecute(_ plan: CapturePlan, _ outcome: Outcome, generation gen: Int) {
+        switch outcome {
+        case .skipped:
+            return
+        case .fast:
+            appliedPlan = plan
+        case .configured(let result):
+            appliedPlan = plan
+            infoLine = result.info
+            activeLens = plan.lens
+            activeProfile = plan.profile
+            activeVideo = result.video
+            previewAspect = result.aspect
+            flashSupported = result.flash
+            torchSupported = result.torch
+            if aeafLocked { aeafLocked = false }
+            refreshRotation(for: plan.lens)
+            if let video = result.video, video != plan.video, !labActive {
+                showToast("\(plan.video.label) isn't available on the \(plan.lens.name) · using \(video.label)")
+            }
+        case .failed:
+            appliedPlan = nil
+            if autoFallback { handleFailure(lens: plan.lens, profile: plan.profile) }
+        }
+        if gen == currentGeneration(), switching { switching = false }
     }
 
     private func refreshRotation(for lens: LensKind) {
@@ -586,61 +923,36 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Auto-fallback
-
-    private func startWatchdog() {
-        guard watchdog == nil else { return }
-        watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
-    }
-
-    private func tick() {
-        let s = monitor.snapshot()
-        let live = s.sinceLastFrame < 1.0 && s.sinceLastBright < 2.0
-        if live != isLive { isLive = live }
-
-        guard autoFallback, !interrupted,
-              let since = configuredAt, let lens = activeLens, let profile = activeProfile else { return }
-        guard Date().timeIntervalSince(lastShotAt) > 3 else { return }
-        let age = Date().timeIntervalSince(since)
-        guard age > 4 else { return }
-
-        let stalled = s.frames == 0 || s.sinceLastFrame > 3
-        let blackFromStart = age < 9 && s.samples >= 12 && s.brightSamples == 0
-        if stalled || blackFromStart {
-            handleFailure(lens: lens, profile: profile)
-        }
-    }
-
-    /// A lens stopped giving a picture: step down to its next safer mode, or turn it off.
+    /// A lens couldn't be opened: step down to its next safer mode, or turn it off.
     private func handleFailure(lens: LensKind, profile: CaptureProfile) {
-        configuredAt = nil
         let all = CaptureProfile.all
         let index = all.firstIndex(of: profile) ?? 0
         let next = index + 1 < all.count ? all[index + 1] : nil
         store.setProfile(next, for: lens)
         if let next {
-            showToast("\(lens.name): no picture · switched to \(next.name)")
+            showToast("\(lens.name) didn't open · trying \(next.name)")
         } else {
             showToast("\(lens.name) isn't working · turned off (retry in Lens Lab)")
-            if lens == .front { isFront = false; zoom = 1 }
+            if lens == .front {
+                isFront = false
+                zoom = 1
+            }
         }
         applyCurrentPlan()
     }
 
-    // MARK: - Taking photos
+    // MARK: - Photos
 
     func capture() {
         guard activeLens != nil else { return }
-        lastShotAt = Date()
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
-        let flash = flashMode
+        let flash: AVCaptureDevice.FlashMode = mode == .photo ? flashMode : .off
         let quality = activeProfile?.quality.av ?? .balanced
+        let crop: CGFloat? = mode == .photo ? store.photoAspect.longToShort : nil
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
         sessionQueue.async {
-            guard self.deviceInput != nil else { return }
+            guard self.deviceInput != nil, self.session.outputs.contains(self.photoOutput) else { return }
             let settings: AVCapturePhotoSettings
             if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
@@ -664,7 +976,7 @@ final class CameraManager: NSObject, ObservableObject {
                 completion: { data in
                     self.sessionQueue.async { self.captureDelegates[id] = nil }
                     if let data {
-                        self.save(data)
+                        self.savePhoto(data, longToShort: crop)
                     } else {
                         DispatchQueue.main.async { self.showToast("Photo failed · try again") }
                     }
@@ -675,24 +987,163 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func save(_ data: Data) {
+    private func savePhoto(_ data: Data, longToShort: CGFloat?) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let image = UIImage(data: data) else { return }
-            let scale = 200 / max(image.size.width, image.size.height)
-            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-            let thumb = image.preparingThumbnail(of: size)
-            DispatchQueue.main.async { self.thumbnail = thumb }
+            var output = data
+            if let ratio = longToShort, let cropped = Self.crop(data, longToShort: ratio) {
+                output = cropped
+            }
+            let final = output
+            if let thumb = Self.thumbnail(from: final) {
+                DispatchQueue.main.async { self.thumbnail = thumb }
+            }
+            self.addToLibrary { request in
+                request.addResource(with: .photo, data: final, options: nil)
+            }
         }
+    }
+
+    /// Center-crops a photo to 1:1 or 16:9 (keeps its HEIC format and metadata).
+    /// Returns nil when no crop is needed or it can't be done.
+    static func crop(_ data: Data, longToShort target: CGFloat) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let long = max(w, h), short = min(w, h)
+        guard short > 0, abs(long / short - target) > 0.01 else { return nil }
+        var newLong = long, newShort = short
+        if long / short > target {
+            newLong = (short * target).rounded()
+        } else {
+            newShort = (long / target).rounded()
+        }
+        let cropW = w >= h ? newLong : newShort
+        let cropH = w >= h ? newShort : newLong
+        let rect = CGRect(x: ((w - cropW) / 2).rounded(), y: ((h - cropH) / 2).rounded(), width: cropW, height: cropH)
+        guard let cropped = image.cropping(to: rect) else { return nil }
+
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, type, 1, nil) else { return nil }
+        var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        let exifKey = kCGImagePropertyExifDictionary as String
+        if var exif = properties[exifKey] as? [String: Any] {
+            exif[kCGImagePropertyExifPixelXDimension as String] = cropped.width
+            exif[kCGImagePropertyExifPixelYDimension as String] = cropped.height
+            properties[exifKey] = exif
+        }
+        properties[kCGImageDestinationLossyCompressionQuality as String] = 0.9
+        CGImageDestinationAddImage(destination, cropped, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
+    private static func thumbnail(from data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 240,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    private func addToLibrary(_ change: @escaping (PHAssetCreationRequest) -> Void, failed: (() -> Void)? = nil) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async { self.showToast("Allow Photos access in Settings to save") }
+                failed?()
                 return
             }
             PHPhotoLibrary.shared().performChanges({
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+                change(PHAssetCreationRequest.forAsset())
             }) { ok, _ in
-                if !ok { DispatchQueue.main.async { self.showToast("Couldn't save photo") } }
+                if !ok {
+                    DispatchQueue.main.async { self.showToast("Couldn't save to Photos") }
+                    failed?()
+                }
             }
+        }
+    }
+
+    // MARK: - Video
+
+    private func startRecording() {
+        guard mode == .video, activeLens != nil, !isRecording else { return }
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
+        isRecording = true
+        recordingStarted = nil
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        sessionQueue.async {
+            guard self.session.outputs.contains(self.movieOutput), !self.movieOutput.isRecording,
+                  self.movieOutput.connection(with: .video) != nil else {
+                DispatchQueue.main.async { self.recordingEnded() }
+                return
+            }
+            if let connection = self.movieOutput.connection(with: .video), let angle,
+               connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("mov")
+            let delegate = MovieRecordingDelegate(
+                onStart: {
+                    DispatchQueue.main.async { self.recordingStarted = Date() }
+                },
+                onFinish: { url, error in
+                    var success = true
+                    if let error = error as NSError? {
+                        success = (error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+                    }
+                    self.sessionQueue.async { self.movieDelegate = nil }
+                    DispatchQueue.main.async { self.recordingEnded() }
+                    if success {
+                        self.saveVideo(url)
+                    } else {
+                        try? FileManager.default.removeItem(at: url)
+                        DispatchQueue.main.async { self.showToast("Recording failed") }
+                    }
+                }
+            )
+            self.movieDelegate = delegate
+            self.movieOutput.startRecording(to: url, recordingDelegate: delegate)
+        }
+    }
+
+    func stopRecording() {
+        sessionQueue.async {
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+        }
+    }
+
+    private func recordingEnded() {
+        isRecording = false
+        recordingStarted = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        // Back to the right lens for the current zoom.
+        applyCurrentPlan()
+    }
+
+    private func saveVideo(_ url: URL) {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: 240)
+        generator.generateCGImageAsynchronously(for: .zero) { image, _, _ in
+            if let image {
+                let thumb = UIImage(cgImage: image)
+                DispatchQueue.main.async { self.thumbnail = thumb }
+            }
+            self.addToLibrary({ request in
+                let options = PHAssetResourceCreationOptions()
+                options.shouldMoveFile = true
+                request.addResource(with: .video, fileURL: url, options: options)
+            }, failed: {
+                try? FileManager.default.removeItem(at: url)
+            })
         }
     }
 
@@ -708,7 +1159,7 @@ final class CameraManager: NSObject, ObservableObject {
         toastWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.toast = nil }
         toastWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 }
 
@@ -733,5 +1184,25 @@ final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         completion(data)
+    }
+}
+
+/// Reports when a video recording really starts and when its file is finished.
+final class MovieRecordingDelegate: NSObject, AVCaptureFileOutputRecordingDelegate {
+    private let onStart: () -> Void
+    private let onFinish: (URL, Error?) -> Void
+
+    init(onStart: @escaping () -> Void, onFinish: @escaping (URL, Error?) -> Void) {
+        self.onStart = onStart
+        self.onFinish = onFinish
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        onStart()
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        onFinish(outputFileURL, error)
     }
 }

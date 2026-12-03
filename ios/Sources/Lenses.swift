@@ -81,6 +81,60 @@ enum LensKind: String, CaseIterable, Identifiable {
     }
 }
 
+enum CaptureMode: String, CaseIterable, Identifiable {
+    case video = "VIDEO"
+    case photo = "PHOTO"
+    var id: String { rawValue }
+}
+
+enum PhotoAspect: String, CaseIterable {
+    case fourThree = "4:3"
+    case square = "1:1"
+    case wide = "16:9"
+
+    /// Width / height of the preview in portrait.
+    var portraitRatio: CGFloat {
+        switch self {
+        case .fourThree: return 3.0 / 4.0
+        case .square: return 1
+        case .wide: return 9.0 / 16.0
+        }
+    }
+
+    /// Long side ÷ short side of the saved photo.
+    var longToShort: CGFloat {
+        switch self {
+        case .fourThree: return 4.0 / 3.0
+        case .square: return 1
+        case .wide: return 16.0 / 9.0
+        }
+    }
+
+    var next: PhotoAspect {
+        switch self {
+        case .fourThree: return .square
+        case .square: return .wide
+        case .wide: return .fourThree
+        }
+    }
+}
+
+struct VideoSpec: Equatable {
+    var resolution: VideoResolution
+    var fps: Int
+    var hdr: Bool
+
+    var label: String { "\(resolution.rawValue) · \(fps)" + (hdr ? " · HDR" : "") }
+}
+
+enum VideoResolution: String, CaseIterable {
+    case hd = "HD"
+    case uhd = "4K"
+
+    var width: Int32 { self == .hd ? 1920 : 3840 }
+    var height: Int32 { self == .hd ? 1080 : 2160 }
+}
+
 /// One way of running a lens. Ordered from best quality to "safest" for a damaged lens.
 struct CaptureProfile: Identifiable, Hashable {
     enum Resolution: Hashable { case max, p1080, p720 }
@@ -125,20 +179,20 @@ struct CaptureProfile: Identifiable, Hashable {
     ]
 }
 
-/// Remembers which mode each lens should use ("off" = never open it).
+/// Remembers the user's settings and which mode each lens uses ("off" = never open it).
 final class LensStore: ObservableObject {
     static let offID = "off"
 
     @Published private(set) var choices: [LensKind: String]
-    @Published var mirrorFront: Bool {
-        didSet { UserDefaults.standard.set(mirrorFront, forKey: "mirrorFront") }
-    }
-    @Published var setupDone: Bool {
-        didSet { UserDefaults.standard.set(setupDone, forKey: "setupDone") }
-    }
-    @Published var showInfo: Bool {
-        didSet { UserDefaults.standard.set(showInfo, forKey: "showInfo") }
-    }
+    @Published var mirrorFront: Bool { didSet { save(mirrorFront, "mirrorFront") } }
+    @Published var showInfo: Bool { didSet { save(showInfo, "showInfo") } }
+    @Published var grid: Bool { didSet { save(grid, "grid") } }
+    @Published var hdrVideo: Bool { didSet { save(hdrVideo, "hdrVideo") } }
+    @Published var videoResolution: VideoResolution { didSet { save(videoResolution.rawValue, "videoResolution") } }
+    @Published var videoFPS: Int { didSet { save(videoFPS, "videoFPS") } }
+    @Published var photoAspect: PhotoAspect { didSet { save(photoAspect.rawValue, "photoAspect") } }
+    /// Self-timer in seconds (0 = off). Not remembered between launches, like Apple's Camera.
+    @Published var photoTimer = 0
 
     init() {
         let defaults = UserDefaults.standard
@@ -148,8 +202,16 @@ final class LensStore: ObservableObject {
         }
         choices = loaded
         mirrorFront = defaults.object(forKey: "mirrorFront") as? Bool ?? true
-        setupDone = defaults.bool(forKey: "setupDone")
         showInfo = defaults.bool(forKey: "showInfo")
+        grid = defaults.bool(forKey: "grid")
+        hdrVideo = defaults.bool(forKey: "hdrVideo")
+        videoResolution = VideoResolution(rawValue: defaults.string(forKey: "videoResolution") ?? "") ?? .hd
+        videoFPS = defaults.object(forKey: "videoFPS") as? Int ?? 30
+        photoAspect = PhotoAspect(rawValue: defaults.string(forKey: "photoAspect") ?? "") ?? .fourThree
+    }
+
+    private func save(_ value: Any, _ key: String) {
+        UserDefaults.standard.set(value, forKey: key)
     }
 
     func profile(for lens: LensKind) -> CaptureProfile? {

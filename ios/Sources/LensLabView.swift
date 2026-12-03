@@ -1,104 +1,92 @@
 import SwiftUI
 
 /// Tests every lens in every mode and remembers the best one that shows a picture.
+/// Opened from Settings; the camera only runs its frame checker while this screen is open.
 struct LensLabView: View {
-    @EnvironmentObject private var camera: CameraManager
+    @Environment(CameraManager.self) private var camera
     @EnvironmentObject private var store: LensStore
-    @Environment(\.dismiss) private var dismiss
     @State private var expanded: LensKind?
     @State private var busy = false
     @State private var results: [String: Bool] = [:]
-    @State private var diagnostics: [String] = LensKind.diagnostics()
+    @State private var diagnostics: [String] = []
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                preview
-                List {
-                    Section {
-                        Button {
-                            Task { await autoTest() }
-                        } label: {
-                            Label(busy ? "Testing…" : "Test all lenses automatically", systemImage: "wand.and.stars")
-                        }
-                        .disabled(busy)
-                    } footer: {
-                        Text("Point your phone at something bright. Each lens is tried from best quality down to the safest mode, and the best mode that shows a picture is kept. If the preview looks wrong for a mode the test passed, pick another mode by hand.")
-                    }
-
-                    if camera.mainLensMissing {
-                        Section {
-                            Label {
-                                Text("iOS isn't giving apps access to the main (1×) lens on this phone, so it can't be tested. In the camera, 1× and up to 3× are made by zooming the Ultra Wide.")
-                                    .font(.footnote)
-                            } icon: {
-                                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
-                            }
-                        }
-                    }
-
-                    Section("Lenses") {
-                        ForEach(camera.hardwareLenses) { lens in
-                            Button {
-                                withAnimation { expanded = expanded == lens ? nil : lens }
-                            } label: {
-                                lensRow(lens)
-                            }
-                            if expanded == lens {
-                                ForEach(CaptureProfile.all) { profile in
-                                    profileRow(lens, profile)
-                                }
-                                Button(role: .destructive) {
-                                    store.setProfile(nil, for: lens)
-                                } label: {
-                                    HStack {
-                                        Text("Turn this lens off")
-                                        Spacer()
-                                        if store.profile(for: lens) == nil { Image(systemName: "checkmark") }
-                                    }
-                                }
-                                .padding(.leading, 28)
-                                .disabled(busy)
-                            }
-                        }
-                    }
-
-                    Section {
-                        Toggle("Mirror front camera", isOn: $store.mirrorFront)
-                    } footer: {
-                        Text("On: front photos look like a mirror, the same as the preview.")
-                    }
-
-                    Section {
-                        Toggle("Show camera info on screen", isOn: $store.showInfo)
-                        if !camera.infoLine.isEmpty {
-                            Text("Now: " + camera.infoLine).font(.caption)
-                        }
-                        Text("Lenses the app can open: " + camera.hardwareLenses.map(\.name).joined(separator: ", "))
-                            .font(.caption)
-                        ForEach(diagnostics, id: \.self) { line in
-                            Text(line).font(.caption).foregroundColor(.secondary)
-                        }
-                    } header: {
-                        Text("Camera info")
-                    } footer: {
-                        Text("Take a screenshot of this section if something looks wrong.")
-                    }
-                }
-            }
-            .navigationTitle("Lens Lab")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        store.setupDone = true
-                        dismiss()
+        VStack(spacing: 0) {
+            preview
+            List {
+                Section {
+                    Button {
+                        Task { await autoTest() }
+                    } label: {
+                        Label(busy ? "Testing…" : "Test all lenses automatically", systemImage: "wand.and.stars")
                     }
                     .disabled(busy)
+                } footer: {
+                    Text("Point your phone at something bright. Each lens is tried from best quality down to the safest mode, and the best mode that shows a picture is kept. If the preview looks wrong for a mode the test passed, pick another mode by hand.")
+                }
+
+                if camera.mainLensMissing {
+                    Section {
+                        Label {
+                            Text("iOS isn't giving apps access to the main (1×) lens on this phone, so it can't be tested. In the camera, 1× and up to 3× are made by zooming the Ultra Wide in its sharpest mode.")
+                                .font(.footnote)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
+                        }
+                    }
+                }
+
+                Section("Lenses") {
+                    ForEach(camera.hardwareLenses) { lens in
+                        Button {
+                            withAnimation { expanded = expanded == lens ? nil : lens }
+                        } label: {
+                            lensRow(lens)
+                        }
+                        if expanded == lens {
+                            ForEach(CaptureProfile.all) { profile in
+                                profileRow(lens, profile)
+                            }
+                            Button(role: .destructive) {
+                                store.setProfile(nil, for: lens)
+                            } label: {
+                                HStack {
+                                    Text("Turn this lens off")
+                                    Spacer()
+                                    if store.profile(for: lens) == nil { Image(systemName: "checkmark") }
+                                }
+                            }
+                            .padding(.leading, 28)
+                            .disabled(busy)
+                        }
+                    }
+                }
+
+                Section {
+                    if !camera.infoLine.isEmpty {
+                        Text("Now: " + camera.infoLine).font(.caption)
+                    }
+                    Text("Lenses the app can open: " + camera.hardwareLenses.map(\.name).joined(separator: ", "))
+                        .font(.caption)
+                    ForEach(diagnostics, id: \.self) { line in
+                        Text(line).font(.caption).foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("Camera info")
+                } footer: {
+                    Text("Take a screenshot of this section if something looks wrong.")
                 }
             }
         }
-        .onAppear { camera.labOpened() }
+        .navigationTitle("Lens Lab")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(busy)
+        .interactiveDismissDisabled(busy)
+        .onAppear {
+            camera.labOpened()
+            if diagnostics.isEmpty { diagnostics = LensKind.diagnostics() }
+        }
+        .onDisappear { camera.labClosed() }
     }
 
     private var preview: some View {
@@ -106,18 +94,21 @@ struct LensLabView: View {
             Color.black
             CameraPreview(session: camera.session, onLayer: { camera.attach($0) })
                 .aspectRatio(camera.previewAspect, contentMode: .fit)
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(camera.isLive ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-                Text(camera.statusLine.isEmpty ? "Tap a lens, then a mode to preview it" : camera.statusLine)
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(2)
+            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(camera.pictureIsLive() ? Color.green : Color.red)
+                        .frame(width: 8, height: 8)
+                    Text(camera.statusLine.isEmpty ? "Tap a lens, then a mode to preview it" : camera.statusLine)
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.black.opacity(0.6)))
+                .padding(10)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(Color.black.opacity(0.6)))
-            .padding(10)
         }
         .frame(height: 300)
         .clipped()
@@ -191,10 +182,10 @@ struct LensLabView: View {
                     break
                 }
             }
+            guard camera.labActive else { break }
             store.setProfile(chosen, for: lens)
         }
-        store.setupDone = true
-        camera.statusLine = "Done · tap Done to start shooting"
+        camera.statusLine = "Done · go back to start shooting"
         busy = false
     }
 }
