@@ -1,0 +1,130 @@
+import AVFoundation
+import Foundation
+
+/// The physical cameras we use directly. We never open Apple's "virtual"
+/// multi-camera device, because that is what drags the broken lens in.
+enum LensKind: String, CaseIterable, Identifiable {
+    case ultraWide, wide, telephoto, front
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .ultraWide: return "Ultra Wide"
+        case .wide: return "Wide (main)"
+        case .telephoto: return "Telephoto"
+        case .front: return "Front"
+        }
+    }
+
+    var isBack: Bool { self != .front }
+
+    func device() -> AVCaptureDevice? {
+        switch self {
+        case .ultraWide: return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+        case .wide: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        case .telephoto: return AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
+        case .front: return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
+    }
+
+    /// Zoom value shown in the UI for each lens (wide = 1x).
+    /// Read from the phone's own lens switch-over points; this only looks the
+    /// device up, it does not open any camera.
+    static func computeBases() -> [LensKind: CGFloat] {
+        var bases: [LensKind: CGFloat] = [.ultraWide: 0.5, .wide: 1, .telephoto: 3, .front: 1]
+        if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
+            let f = triple.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+            if f.count >= 2, f[0] > 0 {
+                bases[.ultraWide] = 1 / f[0]
+                bases[.telephoto] = f[1] / f[0]
+            }
+        } else if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+            let f = dual.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+            if let first = f.first { bases[.telephoto] = first }
+        } else if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
+            let f = dualWide.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+            if let first = f.first, first > 0 { bases[.ultraWide] = 1 / first }
+        }
+        return bases
+    }
+}
+
+/// One way of running a lens. Ordered from best quality to "safest" for a damaged lens.
+struct CaptureProfile: Identifiable, Hashable {
+    enum Resolution: Hashable { case max, p1080, p720 }
+    enum Focus: Hashable { case auto, locked }
+    enum Quality: Hashable {
+        case best, balanced, fast
+        var av: AVCapturePhotoOutput.QualityPrioritization {
+            switch self {
+            case .best: return .quality
+            case .balanced: return .balanced
+            case .fast: return .speed
+            }
+        }
+    }
+
+    let id: String
+    let name: String
+    let detail: String
+    let resolution: Resolution
+    let focus: Focus
+    let quality: Quality
+
+    static let all: [CaptureProfile] = [
+        CaptureProfile(id: "full", name: "Full quality",
+                       detail: "Highest resolution · autofocus · full Apple processing",
+                       resolution: .max, focus: .auto, quality: .best),
+        CaptureProfile(id: "full-fixed", name: "Full · fixed focus",
+                       detail: "Highest resolution · focus motor stays still",
+                       resolution: .max, focus: .locked, quality: .balanced),
+        CaptureProfile(id: "full-fast", name: "Full · fast",
+                       detail: "Highest resolution · fixed focus · light processing",
+                       resolution: .max, focus: .locked, quality: .fast),
+        CaptureProfile(id: "hd", name: "HD mode",
+                       detail: "1080p sensor mode · autofocus (like WhatsApp)",
+                       resolution: .p1080, focus: .auto, quality: .balanced),
+        CaptureProfile(id: "hd-fixed", name: "HD · fixed focus",
+                       detail: "1080p sensor mode · focus motor stays still",
+                       resolution: .p1080, focus: .locked, quality: .fast),
+        CaptureProfile(id: "safe", name: "Safe mode",
+                       detail: "720p sensor mode · fixed focus · lightest load",
+                       resolution: .p720, focus: .locked, quality: .fast),
+    ]
+}
+
+/// Remembers which mode each lens should use ("off" = never open it).
+final class LensStore: ObservableObject {
+    static let offID = "off"
+
+    @Published private(set) var choices: [LensKind: String]
+    @Published var mirrorFront: Bool {
+        didSet { UserDefaults.standard.set(mirrorFront, forKey: "mirrorFront") }
+    }
+    @Published var setupDone: Bool {
+        didSet { UserDefaults.standard.set(setupDone, forKey: "setupDone") }
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        var loaded: [LensKind: String] = [:]
+        for lens in LensKind.allCases {
+            loaded[lens] = defaults.string(forKey: "lens.\(lens.rawValue)") ?? CaptureProfile.all[0].id
+        }
+        choices = loaded
+        mirrorFront = defaults.object(forKey: "mirrorFront") as? Bool ?? true
+        setupDone = defaults.bool(forKey: "setupDone")
+    }
+
+    func profile(for lens: LensKind) -> CaptureProfile? {
+        guard let id = choices[lens], id != Self.offID else { return nil }
+        return CaptureProfile.all.first { $0.id == id } ?? CaptureProfile.all[0]
+    }
+
+    func setProfile(_ profile: CaptureProfile?, for lens: LensKind) {
+        let id = profile?.id ?? Self.offID
+        choices[lens] = id
+        UserDefaults.standard.set(id, forKey: "lens.\(lens.rawValue)")
+    }
+}
