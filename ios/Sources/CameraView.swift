@@ -98,7 +98,6 @@ struct CameraView: View {
         .onChange(of: store.photoFormat) { camera.settingsChanged() }
         .onChange(of: store.lensCorrection) { camera.settingsChanged() }
         .onChange(of: store.fasterShooting) { camera.settingsChanged() }
-        .onChange(of: store.photoAspect) { camera.settingsChanged() }
         .onChange(of: library.newestID) { camera.clearThumbnail() }
         .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
         .sheet(isPresented: $showSettings) {

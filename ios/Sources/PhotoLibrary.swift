@@ -15,6 +15,8 @@ final class PhotoLibrary {
     private(set) var latestThumbnail: UIImage?
     /// Your own albums, for "Add To" in the viewer's ⋯ menu.
     private(set) var albums: [Album] = []
+    /// ♡ taps shown at once, before Photos has saved them.
+    private(set) var favoriteOverrides: [String: Bool] = [:]
 
     struct Album: Identifiable, Hashable {
         let id: String
@@ -108,6 +110,12 @@ final class PhotoLibrary {
                 DispatchQueue.main.async {
                     self.assets = list
                     self.latestThumbnail = thumb
+                    if !self.favoriteOverrides.isEmpty {
+                        // Keep only the ♡ taps Photos hasn't caught up with yet.
+                        let saved = Dictionary(list.suffix(400).map { ($0.localIdentifier, $0.isFavorite) },
+                                               uniquingKeysWith: { first, _ in first })
+                        self.favoriteOverrides = self.favoriteOverrides.filter { saved[$0.key] != $0.value }
+                    }
                     if self.newestID != newest?.localIdentifier { self.newestID = newest?.localIdentifier }
                 }
             }
@@ -434,10 +442,20 @@ final class PhotoLibrary {
         }
     }
 
+    func isFavorite(_ asset: PHAsset) -> Bool {
+        favoriteOverrides[asset.localIdentifier] ?? asset.isFavorite
+    }
+
+    /// The heart fills at once; Photos saves it in the background.
     func toggleFavorite(_ asset: PHAsset) {
+        let id = asset.localIdentifier
+        let value = !isFavorite(asset)
+        favoriteOverrides[id] = value
         PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest(for: asset).isFavorite = !asset.isFavorite
-        }, completionHandler: nil)
+            PHAssetChangeRequest(for: asset).isFavorite = value
+        }) { ok, _ in
+            if !ok { DispatchQueue.main.async { self.favoriteOverrides[id] = nil } }
+        }
     }
 
     /// iOS asks the user to confirm.

@@ -255,7 +255,7 @@ struct PhotoViewer: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 0) {
-                barButton(asset.isFavorite ? "heart.fill" : "heart") { library.toggleFavorite(asset) }
+                barButton(library.isFavorite(asset) ? "heart.fill" : "heart") { library.toggleFavorite(asset) }
                 barButton("info.circle") { infoFor = AssetRef(asset: asset) }
                 barButton("slider.horizontal.3", enabled: asset.mediaType == .image) { editFor = AssetRef(asset: asset) }
             }
@@ -280,6 +280,7 @@ struct PhotoViewer: View {
             Image(systemName: symbol)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundColor(.white)
+                .contentTransition(.symbolEffect(.replace))
                 .frame(width: 52, height: 50)
                 .contentShape(Rectangle())
         }

@@ -23,11 +23,8 @@ struct CapturePlan: Equatable {
     let live: Bool
     let lensCorrection: Bool
     let fastShooting: Bool
-    /// Hand Apple's heavy processing to iOS to finish in the background (instant shutter, full quality).
-    /// Only for uncropped, non-Live, non-RAW photos, because the result can't be edited by the app.
-    let deferred: Bool
 
-    /// True when only zoom / torch / HEIF↔JPEG / deferred differ, which can change without rebuilding the session.
+    /// True when only zoom / torch / HEIF↔JPEG differ, which can change without rebuilding the session.
     func sameSetup(as other: CapturePlan) -> Bool {
         guard lens == other.lens, profile == other.profile, mirror == other.mirror, mode == other.mode,
               sharpCrop == other.sharpCrop, audio == other.audio, monitor == other.monitor,
@@ -108,6 +105,9 @@ final class CameraManager {
     @ObservationIgnored private var movieDelegate: MovieRecordingDelegate?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pressureObservation: NSKeyValueObservation?
+    /// Session queue only: set after a camera error in photo mode, turns off responsive capture
+    /// and fast-capture priority so the camera keeps working.
+    @ObservationIgnored private var photoExtrasOff = false
 
     // MARK: Main-thread helpers
     @ObservationIgnored private var appliedPlan: CapturePlan?
@@ -169,10 +169,18 @@ final class CameraManager {
         let center = NotificationCenter.default
         center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] note in
             guard let self else { return }
-            if let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError {
-                self.showToast("Camera error \(error.code) · restarting")
-            }
+            let code = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code
             self.sessionQueue.async {
+                // A photo setup this phone didn't like: rebuild it once without the extra speed features.
+                if self.configuredPlan?.mode == .photo, !self.photoExtrasOff {
+                    self.photoExtrasOff = true
+                    self.configuredPlan = nil
+                    DispatchQueue.main.async { self.applyCurrentPlan() }
+                    return
+                }
+                DispatchQueue.main.async {
+                    if let code { self.showToast("Camera error \(code) · restarting") }
+                }
                 if !self.session.isRunning { self.session.startRunning() }
             }
         }
@@ -231,7 +239,6 @@ final class CameraManager {
         let photo = planMode == .photo && !monitor
         let format: PhotoFormat = photo ? store.photoFormat : .heif
         let live = photo && store.livePhoto && format != .raw
-        let deferred = photo && store.photoAspect == .fourThree && format != .raw && !live
         let micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         return CapturePlan(
             lens: lens, profile: profile, deviceZoom: deviceZoom,
@@ -246,8 +253,7 @@ final class CameraManager {
             format: format,
             live: live,
             lensCorrection: store.lensCorrection,
-            fastShooting: store.fasterShooting,
-            deferred: deferred
+            fastShooting: store.fasterShooting
         )
     }
 
@@ -714,13 +720,7 @@ final class CameraManager {
                 }
                 device.unlockForConfiguration()
             }
-            if plan.mode == .photo, current.deferred != plan.deferred,
-               photoOutput.isAutoDeferredPhotoDeliverySupported {
-                session.beginConfiguration()
-                photoOutput.isAutoDeferredPhotoDeliveryEnabled = plan.deferred
-                session.commitConfiguration()
-                preparePhotoSettings(format: plan.format)
-            } else if plan.mode == .photo, current.format != plan.format {
+            if plan.mode == .photo, current.format != plan.format {
                 preparePhotoSettings(format: plan.format)
             }
             configuredPlan = plan
@@ -968,15 +968,12 @@ final class CameraManager {
                 photoOutput.isZeroShutterLagEnabled = true
             }
             // The next photo can start while the last one is still processing.
-            if photoOutput.isResponsiveCaptureSupported {
+            // (Switched off for good if this phone's camera ever errors with them on.)
+            if !photoExtrasOff, photoOutput.isResponsiveCaptureSupported {
                 photoOutput.isResponsiveCaptureEnabled = true
             }
-            if plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
+            if !photoExtrasOff, plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
                 photoOutput.isFastCapturePrioritizationEnabled = true
-            }
-            // Apple's own trick: the shutter is free again at once and iOS finishes Deep Fusion later.
-            if plan.deferred, photoOutput.isAutoDeferredPhotoDeliverySupported {
-                photoOutput.isAutoDeferredPhotoDeliveryEnabled = true
             }
         } else {
             if photoOutput.isZeroShutterLagEnabled { photoOutput.isZeroShutterLagEnabled = false }
