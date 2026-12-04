@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel Mac for now: GitHub has had no free Apple-chip Macs (jobs cancelled after waiting).
+    # Back to macos-latest once that clears.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
