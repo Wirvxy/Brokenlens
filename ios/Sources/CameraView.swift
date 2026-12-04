@@ -1,35 +1,89 @@
 import AVFoundation
 import SwiftUI
 
-/// Main screen, laid out like Apple's iOS 26 Camera with Liquid Glass controls. It is split
-/// into small views that each read only the camera state they show, so e.g. a zoom change
-/// redraws just the zoom buttons.
+/// Main screen, laid out like Apple's iOS 26 Camera (measured from real screenshots):
+/// status icons at the top, zoom buttons, shutter with the controls button beside it,
+/// and thumbnail · VIDEO/PHOTO · flip along the bottom. The ⋯ button opens the controls card.
 struct CameraView: View {
     @Environment(CameraManager.self) private var camera
+    @Environment(PhotoLibrary.self) private var library
     @EnvironmentObject private var store: LensStore
     @Environment(\.scenePhase) private var scenePhase
-    @State private var panel: Panel = .modes
+    @State private var panel: Panel?
     @State private var showSettings = false
+    @State private var showViewer = false
+    @Namespace private var viewerSpace
 
-    enum Panel { case modes, controls, exposure }
-
-    static let topBarHeight: CGFloat = 56
-    static let bottomHeight: CGFloat = 186
+    enum Panel { case controls, exposure }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if camera.authorization == .denied || camera.authorization == .restricted {
-                PermissionView()
-            } else {
-                layout
+        GeometryReader { geo in
+            let m = Metrics(size: geo.size, insets: geo.safeAreaInsets)
+            let preview = m.previewFrame(ratio: viewfinderRatio)
+            ZStack(alignment: .topLeading) {
+                Color.black
+
+                Viewfinder(grid: store.grid, openSettings: { showSettings = true })
+                    .frame(width: preview.width, height: preview.height)
+                    .position(x: preview.midX, y: preview.midY)
+
+                if camera.authorization == .denied || camera.authorization == .restricted {
+                    PermissionView()
+                        .frame(width: m.width)
+                        .position(x: m.width / 2, y: m.height / 2)
+                }
+
+                if panel == nil {
+                    ZoomBar()
+                        .position(x: m.width / 2, y: m.zoomY)
+                    ShutterButton()
+                        .position(x: m.width / 2, y: m.shutterY)
+                    ShutterSideButton(openPanel: openPanel)
+                        .position(x: m.width - 59, y: m.shutterY)
+                    if !camera.isRecording {
+                        ThumbnailButton(namespace: viewerSpace, open: openViewer)
+                            .position(x: 58, y: m.bottomY)
+                        ModeSwitcher()
+                            .position(x: m.width / 2, y: m.bottomY)
+                        Button { camera.flip() } label: {
+                            GlassIcon(systemName: "arrow.triangle.2.circlepath", size: 47, tint: CameraStyle.button)
+                        }
+                        .buttonStyle(PressStyle())
+                        .position(x: m.width - 59, y: m.bottomY)
+                    }
+                } else {
+                    // Tap anywhere outside the card to close it.
+                    Color.black.opacity(0.001)
+                        .onTapGesture { closePanel() }
+                    VStack {
+                        Spacer(minLength: 0)
+                        ControlPanel(panel: $panel, bottomInset: m.bottom, openSettings: {
+                            closePanel()
+                            showSettings = true
+                        })
+                        .padding(.horizontal, 9)
+                        .padding(.bottom, 8)
+                    }
+                    .frame(width: m.width, height: m.height)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                TopIcons()
+                    .position(x: m.width / 2, y: m.topY)
+
+                Notices()
+                    .frame(width: m.width, height: 220, alignment: .top)
+                    .position(x: m.width / 2, y: m.topY + 32 + 110)
             }
+            .frame(width: m.width, height: m.height)
+            .animation(.snappy(duration: 0.3), value: viewfinderRatio)
         }
+        .ignoresSafeArea()
         .statusBarHidden(true)
         .preferredColorScheme(.dark)
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
-                camera.start()
+                if !showViewer { camera.start() }
             } else if phase == .background {
                 camera.stop()
             }
@@ -38,73 +92,89 @@ struct CameraView: View {
         .onChange(of: store.videoFPS) { camera.settingsChanged() }
         .onChange(of: store.hdrVideo) { camera.settingsChanged() }
         .onChange(of: store.mirrorFront) { camera.settingsChanged() }
-        .onChange(of: store.sloMoFPS) { camera.settingsChanged() }
         .onChange(of: store.enhancedStabilization) { camera.settingsChanged() }
-        .onChange(of: camera.mode) { _, mode in
-            if let hint = mode.hint { camera.showToast(hint) }
-        }
+        .onChange(of: store.livePhoto) { camera.settingsChanged() }
+        .onChange(of: store.photoFormat) { camera.settingsChanged() }
+        .onChange(of: store.lensCorrection) { camera.settingsChanged() }
+        .onChange(of: store.fasterShooting) { camera.settingsChanged() }
+        .onChange(of: library.newestID) { camera.clearThumbnail() }
+        .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
         .sheet(isPresented: $showSettings) {
             SettingsView()
                 .environment(camera)
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
         }
+        .fullScreenCover(isPresented: $showViewer, onDismiss: { camera.start() }) {
+            PhotoViewer()
+                .environment(library)
+                .zoomTransition(id: "thumbnail", in: viewerSpace)
+        }
     }
 
     private var viewfinderRatio: CGFloat {
-        switch camera.mode {
-        case .photo: return store.photoAspect.portraitRatio
-        case .portrait, .pano: return 3.0 / 4.0
-        default: return 9.0 / 16.0
-        }
+        camera.mode.isVideo ? 9.0 / 16.0 : store.photoAspect.portraitRatio
     }
 
-    private var layout: some View {
-        GeometryReader { geo in
-            let ratio = viewfinderRatio
-            let width = geo.size.width
-            let height = min(width / ratio, geo.size.height)
-            let available = geo.size.height - Self.topBarHeight - Self.bottomHeight
-            // 4:3 and 1:1 sit under the top bar; 16:9 and video fill the screen behind the glass controls.
-            let fits = height <= available + 0.5
-            let region = min(available, width * 4 / 3)
-            let centerY = fits ? Self.topBarHeight + region / 2 : geo.size.height / 2
-            let top = centerY - height / 2
-            let noticesTop = max(14, Self.topBarHeight - top + 14)
-            let barBackground = fits ? Color.black : Color.black.opacity(0.18)
+    private func openPanel() {
+        withAnimation(.snappy(duration: 0.32)) { panel = .controls }
+    }
 
-            ZStack(alignment: .top) {
-                Viewfinder(grid: store.grid, noticesTop: noticesTop, openSettings: { showSettings = true })
-                    .frame(width: width, height: height)
-                    .position(x: width / 2, y: centerY)
+    private func closePanel() {
+        withAnimation(.snappy(duration: 0.28)) { panel = nil }
+    }
 
-                VStack(spacing: 0) {
-                    TopBar(panel: $panel, openSettings: { showSettings = true })
-                        .frame(height: Self.topBarHeight)
-                        .background(barBackground)
-                    Spacer(minLength: 0)
-                    ZoomBar()
-                        .padding(.bottom, 12)
-                    BottomArea(panel: $panel)
-                        .frame(height: Self.bottomHeight)
-                        .background(barBackground)
-                }
-            }
-            .animation(.snappy(duration: 0.3), value: ratio)
-        }
+    private func openViewer() {
+        guard !camera.isRecording else { return }
+        camera.stop() // the camera rests while you look at photos (saves battery, frees the speaker)
+        showViewer = true
     }
 }
 
-extension CaptureMode {
-    /// Shown once when the mode is picked.
-    var hint: String? {
-        switch self {
-        case .portrait: return "Portrait blurs the background behind people"
-        case .cinematic: return "Cinematic blurs the background behind people · added after you stop"
-        case .timelapse: return "Time-lapse plays 15× faster · keep the phone still"
-        case .slomo: return "Slo-mo · films at high speed for slow motion"
-        default: return nil
+/// Colors measured from the iOS 26 Camera screenshots.
+enum CameraStyle {
+    static let button = Color(white: 0.16)
+    static let card = Color(white: 0.13)
+    static let ring = Color(white: 0.17)
+    static let red = Color(red: 1, green: 0.23, blue: 0.25)
+}
+
+/// Where everything goes, in full-screen points (iPhone 13 Pro: 390 × 844).
+struct Metrics {
+    let width: CGFloat
+    let height: CGFloat
+    let top: CGFloat
+    let bottom: CGFloat
+
+    init(size: CGSize, insets: EdgeInsets) {
+        width = size.width
+        height = size.height
+        top = max(insets.top, 20)
+        bottom = insets.bottom > 0 ? insets.bottom : 12
+    }
+
+    var topY: CGFloat { top + 32 }
+    var bottomY: CGFloat { height - bottom - 24 }
+    var shutterY: CGFloat { bottomY - 96 }
+    var zoomY: CGFloat { shutterY - 92 }
+
+    /// 4:3 and 1:1 sit under the status icons; 16:9 and video are centered on the screen.
+    func previewFrame(ratio: CGFloat) -> CGRect {
+        let h = width / ratio
+        if ratio >= 0.7 {
+            let regionTop = top + 53
+            let regionHeight = width * 4 / 3
+            return CGRect(x: 0, y: regionTop + (regionHeight - h) / 2, width: width, height: h)
         }
+        return CGRect(x: 0, y: (height - h) / 2, width: width, height: h)
+    }
+}
+
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
     }
 }
 
@@ -113,7 +183,6 @@ extension CaptureMode {
 struct Viewfinder: View {
     @Environment(CameraManager.self) var camera
     let grid: Bool
-    let noticesTop: CGFloat
     let openSettings: () -> Void
     @State var focusPoint: CGPoint?
     @State var focusID = 0
@@ -150,9 +219,7 @@ struct Viewfinder: View {
             }
             SwitchCover()
             BlinkCover()
-            PanoOverlay()
             CountdownOverlay()
-            Notices(top: noticesTop)
             StatusOverlay(openSettings: openSettings)
         }
         .clipped()
@@ -213,120 +280,6 @@ struct CountdownOverlay: View {
     }
 }
 
-/// Panorama guide: a glass band that fills with the panorama while the phone moves.
-struct PanoOverlay: View {
-    @Environment(CameraManager.self) private var camera
-
-    var body: some View {
-        if camera.mode == .pano && !camera.labActive {
-            GeometryReader { geo in
-                let width = max(120, geo.size.width - 36)
-                let height = width / 3
-                VStack(spacing: 10) {
-                    Text(camera.isRecording ? "Keep moving slowly · tap to finish"
-                                            : "Tap the shutter, then move slowly to one side")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .glassBackground(Capsule())
-                    ZStack {
-                        if let image = camera.panoPreview {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                        } else {
-                            HStack {
-                                Image(systemName: "chevron.left.2")
-                                Spacer()
-                                Rectangle().fill(Color.yellow).frame(width: 2, height: height * 0.7)
-                                Spacer()
-                                Image(systemName: "chevron.right.2")
-                            }
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(.yellow)
-                            .padding(.horizontal, 18)
-                        }
-                    }
-                    .frame(width: width, height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .glassBackground(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .allowsHitTesting(false)
-        }
-    }
-}
-
-/// Toasts, AE/AF LOCK, progress and the optional camera info line, at the top of the viewfinder.
-struct Notices: View {
-    @Environment(CameraManager.self) var camera
-    @EnvironmentObject var store: LensStore
-    let top: CGFloat
-
-    var body: some View {
-        VStack(spacing: 8) {
-            if camera.aeafLocked {
-                Text("AE/AF LOCK")
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.yellow))
-                    .foregroundColor(.black)
-            }
-            if let progress = camera.processing {
-                HStack(spacing: 8) {
-                    ProgressView().tint(.white).controlSize(.small)
-                    Text(progress).monospacedDigit()
-                }
-                .font(.footnote.weight(.semibold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassBackground(Capsule())
-                .transition(.opacity)
-            }
-            if let toast = camera.toast {
-                Text(toast)
-                    .font(.footnote.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassBackground(Capsule(), tint: Color.black.opacity(0.25))
-                    .padding(.horizontal, 16)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
-            }
-            if store.showInfo {
-                if !camera.infoLine.isEmpty {
-                    Text(camera.infoLine)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.6)))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                }
-                if let note = camera.servingNote {
-                    Text(note)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.yellow.opacity(0.85)))
-                        .foregroundColor(.black)
-                }
-            }
-            Spacer()
-        }
-        .padding(.top, top)
-        .animation(.snappy(duration: 0.25), value: camera.toast)
-        .animation(.snappy(duration: 0.25), value: camera.processing)
-        .allowsHitTesting(false)
-    }
-}
-
 struct StatusOverlay: View {
     @Environment(CameraManager.self) var camera
     let openSettings: () -> Void
@@ -368,161 +321,131 @@ struct GridOverlay: View {
     }
 }
 
-// MARK: - Top bar
-
-struct TopBar: View {
-    @Environment(CameraManager.self) var camera
-    @EnvironmentObject var store: LensStore
-    @Binding var panel: CameraView.Panel
-    let openSettings: () -> Void
-
-    var body: some View {
-        ZStack {
-            if camera.isRecording {
-                if camera.mode != .pano {
-                    RecordingTimer(start: camera.recordingStarted)
-                }
-            } else {
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) { panel = panel == .modes ? .controls : .modes }
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 14, weight: .bold))
-                        .rotationEffect(.degrees(panel == .modes ? 0 : 180))
-                        .foregroundColor(panel == .modes ? .white : .yellow)
-                        .frame(width: 54, height: 34)
-                        .glassBackground(Capsule(), interactive: true)
-                }
-                .buttonStyle(.plain)
-            }
-
-            HStack(spacing: 8) {
-                if camera.mode != .pano {
-                    FlashButton()
-                }
-                if camera.exposureBias != 0 && !camera.isRecording {
-                    Label(String(format: "%+.1f", camera.exposureBias), systemImage: "plusminus.circle")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.yellow)
-                }
-                Spacer()
-                if !camera.isRecording {
-                    ModePill()
-                    Button(action: openSettings) {
-                        GlassIcon(systemName: "gearshape", size: 38)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-    }
-}
-
-/// The small format pill at the top right, different for each mode.
-struct ModePill: View {
+/// Toasts, AE/AF LOCK and the optional camera info line, under the status icons.
+struct Notices: View {
     @Environment(CameraManager.self) private var camera
     @EnvironmentObject private var store: LensStore
 
     var body: some View {
-        switch camera.mode {
-        case .video:
-            VideoFormatPill()
-        case .slomo:
-            Button {
-                store.sloMoFPS = store.sloMoFPS == 240 ? 120 : 240
-            } label: {
-                pill("HD · \(store.sloMoFPS)")
+        VStack(spacing: 8) {
+            if camera.aeafLocked {
+                Text("AE/AF LOCK")
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.yellow))
+                    .foregroundColor(.black)
             }
-            .buttonStyle(.plain)
-        case .cinematic, .timelapse:
-            pill("HD · 30")
-        case .photo, .portrait:
-            if store.photoTimer > 0 {
-                Label("\(store.photoTimer)s", systemImage: "timer")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.yellow)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
-                    .glassBackground(Capsule())
+            if let toast = camera.toast {
+                Text(toast)
+                    .font(.system(size: 14, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassBackground(Capsule(), tint: CameraStyle.button)
+                    .padding(.horizontal, 20)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
-        case .pano:
-            EmptyView()
+            if store.showInfo {
+                if !camera.infoLine.isEmpty {
+                    Text(camera.infoLine)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.6)))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                }
+                if let note = camera.servingNote {
+                    Text(note)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.yellow.opacity(0.85)))
+                        .foregroundColor(.black)
+                }
+            }
         }
-    }
-
-    private func pill(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundColor(.white)
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .glassBackground(Capsule(), interactive: true)
+        .animation(.snappy(duration: 0.25), value: camera.toast)
+        .allowsHitTesting(false)
     }
 }
 
-struct FlashButton: View {
-    @Environment(CameraManager.self) var camera
-    var glass = true
+// MARK: - Top
 
-    var body: some View {
-        let video = camera.mode.isVideo
-        let enabled = video ? camera.torchSupported : camera.flashSupported
-        let lit = video ? camera.torchMode == .on : camera.flashMode == .on
-        Button { camera.cycleFlash() } label: {
-            if glass {
-                GlassIcon(systemName: symbol(video: video), size: 38,
-                          tint: lit ? Color.yellow : nil, foreground: lit ? Color.black : Color.white)
-            } else {
-                Image(systemName: symbol(video: video))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(lit ? .yellow : .white)
-                    .frame(width: 40, height: 40)
-            }
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.4)
-    }
-
-    private func symbol(video: Bool) -> String {
-        if video { return camera.torchMode == .on ? "bolt.fill" : "bolt.slash.fill" }
-        switch camera.flashMode {
-        case .on: return "bolt.fill"
-        case .off: return "bolt.slash.fill"
-        default: return "bolt.badge.a.fill"
-        }
-    }
-}
-
-/// "HD · 30" in video mode: tap the resolution or the frame rate to change it.
-struct VideoFormatPill: View {
+/// Flash + Live (photo) or flash + "HD 30" (video), or the red timer while filming.
+struct TopIcons: View {
+    @Environment(CameraManager.self) private var camera
     @EnvironmentObject private var store: LensStore
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button {
-                store.videoResolution = store.videoResolution == .hd ? .uhd : .hd
-            } label: {
-                Text(store.videoResolution.rawValue)
+        if camera.isRecording {
+            RecordingTimer(start: camera.recordingStarted)
+        } else {
+            HStack(spacing: 0) {
+                Button { camera.cycleFlash() } label: {
+                    Image(systemName: flashSymbol)
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundColor(flashLit ? .yellow : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .disabled(!flashEnabled)
+                .opacity(flashEnabled ? 1 : 0.4)
+
+                if camera.mode == .photo {
+                    Button { camera.toggleLive() } label: {
+                        Image(systemName: store.livePhoto ? "livephoto" : "livephoto.slash")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundColor(store.livePhoto ? .yellow : .white)
+                            .frame(width: 44, height: 44)
+                    }
+                } else {
+                    Button { store.cycleVideoFormat() } label: {
+                        VideoFormatLabel(resolution: store.videoResolution.rawValue, fps: store.videoFPS,
+                                         hdr: store.hdrVideo, big: false)
+                            .frame(width: 44, height: 44)
+                    }
+                }
             }
             .buttonStyle(.plain)
-            Text(" · ").foregroundColor(.white.opacity(0.5))
-            Button {
-                store.videoFPS = store.videoFPS == 24 ? 30 : store.videoFPS == 30 ? 60 : 24
-            } label: {
-                Text("\(store.videoFPS)")
-            }
-            .buttonStyle(.plain)
-            if store.hdrVideo {
-                Text(" · HDR").foregroundColor(.yellow)
-            }
         }
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundColor(.white)
-        .padding(.horizontal, 12)
-        .frame(height: 32)
-        .glassBackground(Capsule(), interactive: true)
+    }
+
+    private var flashLit: Bool {
+        camera.mode.isVideo ? camera.torchMode == .on : camera.flashMode != .off
+    }
+
+    private var flashEnabled: Bool {
+        camera.mode.isVideo ? camera.torchSupported : camera.flashSupported
+    }
+
+    private var flashSymbol: String {
+        if camera.mode.isVideo { return camera.torchMode == .on ? "bolt.fill" : "bolt.slash.fill" }
+        switch camera.flashMode {
+        case .on: return "bolt.fill"
+        case .auto: return "bolt.badge.a.fill"
+        default: return "bolt.slash.fill"
+        }
+    }
+}
+
+struct VideoFormatLabel: View {
+    let resolution: String
+    let fps: Int
+    let hdr: Bool
+    let big: Bool
+
+    var body: some View {
+        VStack(spacing: big ? 0 : -1) {
+            Text(resolution)
+                .font(.system(size: big ? 20 : 15, weight: .medium))
+                .foregroundColor(hdr ? .yellow : .white)
+            Text("\(fps)")
+                .font(.system(size: big ? 15 : 10, weight: .medium, design: .monospaced))
+                .foregroundColor(.white)
+        }
     }
 }
 
@@ -535,9 +458,9 @@ struct RecordingTimer: View {
             Text(String(format: "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60))
                 .font(.system(size: 16, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .glassBackground(Capsule(), tint: Color.red.opacity(0.85))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(CameraStyle.red))
         }
     }
 }
@@ -549,13 +472,13 @@ struct ZoomBar: View {
 
     var body: some View {
         let presets = camera.zoomPresets
-        if !presets.isEmpty && !(camera.mode == .pano && camera.isRecording) {
+        if !presets.isEmpty {
             ZoomControl(presets: presets, zoom: camera.zoom) { camera.setZoom($0, animated: true) }
         }
     }
 }
 
-/// The .5 / 1 / 3 buttons in a glass capsule.
+/// .5 · 1× · 3 as separate glass circles; the active one is bigger and shows the exact zoom.
 struct ZoomControl: View {
     let presets: [CGFloat]
     let zoom: CGFloat
@@ -566,22 +489,20 @@ struct ZoomControl: View {
     }
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 8) {
             ForEach(presets, id: \.self) { preset in
                 let active = preset == activePreset
                 Button { onSelect(preset) } label: {
                     Text(active ? Self.label(zoom, suffix: true) : Self.label(preset, suffix: false))
-                        .font(.system(size: active ? 13 : 12, weight: .bold).monospacedDigit())
-                        .foregroundColor(active ? .yellow : .white)
+                        .font(.system(size: active ? 15 : 13, weight: active ? .medium : .semibold).monospacedDigit())
+                        .foregroundColor(.white)
                         .contentTransition(.numericText())
-                        .frame(width: active ? 42 : 34, height: active ? 42 : 34)
-                        .background(Circle().fill(Color.black.opacity(active ? 0.35 : 0.18)))
+                        .frame(width: active ? 38 : 30, height: active ? 38 : 30)
+                        .glassBackground(Circle(), tint: CameraStyle.button, interactive: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
             }
         }
-        .padding(4)
-        .glassBackground(Capsule())
         .animation(.snappy(duration: 0.25), value: activePreset)
         .animation(.snappy(duration: 0.25), value: zoom)
     }
@@ -594,236 +515,7 @@ struct ZoomControl: View {
     }
 }
 
-// MARK: - Bottom
-
-struct BottomArea: View {
-    @Environment(CameraManager.self) var camera
-    @Binding var panel: CameraView.Panel
-
-    var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                if !camera.isRecording {
-                    switch panel {
-                    case .modes: ModePicker().transition(.opacity)
-                    case .controls: ControlsRow(panel: $panel).transition(.opacity)
-                    case .exposure: ExposureSlider(panel: $panel).transition(.opacity)
-                    }
-                }
-            }
-            .frame(height: 42)
-
-            HStack {
-                LeftSlot()
-                Spacer()
-                ShutterButton()
-                Spacer()
-                RightSlot()
-            }
-            .padding(.horizontal, 30)
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 10)
-    }
-}
-
-/// TIME-LAPSE · SLO-MO · CINEMATIC · VIDEO · PHOTO · PORTRAIT · PANO — tap or swipe.
-struct ModePicker: View {
-    @Environment(CameraManager.self) private var camera
-    @GestureState(resetTransaction: Transaction(animation: .snappy(duration: 0.3))) private var drag: CGFloat = 0
-
-    static func width(_ mode: CaptureMode) -> CGFloat {
-        CGFloat(mode.rawValue.count) * 9.6 + 28
-    }
-
-    var body: some View {
-        let modes = CaptureMode.allCases
-        let index = modes.firstIndex(of: camera.mode) ?? 0
-        let widths = modes.map(Self.width)
-        let total = widths.reduce(0, +)
-        let selectedCenter = widths[..<index].reduce(0, +) + widths[index] / 2
-        let offset = total / 2 - selectedCenter
-
-        Color.clear
-            .frame(maxWidth: .infinity)
-            .frame(height: 42)
-            .overlay {
-                HStack(spacing: 0) {
-                    ForEach(modes) { mode in
-                        ModeLabel(mode: mode, selected: mode == camera.mode)
-                            .frame(width: Self.width(mode), height: 42)
-                            .contentShape(Rectangle())
-                            .onTapGesture { camera.setMode(mode) }
-                    }
-                }
-                .fixedSize()
-                .offset(x: offset + drag * 0.7)
-            }
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.14),
-                        .init(color: .black, location: 0.86),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .leading, endPoint: .trailing
-                )
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 10)
-                    .updating($drag) { value, state, _ in state = value.translation.width }
-                    .onEnded { value in
-                        var step = Int((-value.predictedEndTranslation.width / 110).rounded())
-                        if step == 0 && abs(value.translation.width) > 30 {
-                            step = value.translation.width < 0 ? 1 : -1
-                        }
-                        step = max(-3, min(3, step))
-                        let target = min(max(index + step, 0), modes.count - 1)
-                        if target != index { camera.setMode(modes[target]) }
-                    }
-            )
-            .animation(.snappy(duration: 0.3), value: camera.mode)
-            .sensoryFeedback(.selection, trigger: camera.mode)
-    }
-}
-
-struct ModeLabel: View {
-    let mode: CaptureMode
-    let selected: Bool
-
-    var body: some View {
-        Text(mode.rawValue)
-            .font(.system(size: 13, weight: selected ? .bold : .semibold))
-            .kerning(0.8)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .foregroundColor(selected ? .yellow : .white.opacity(0.85))
-            .shadow(color: .black.opacity(0.35), radius: 2)
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(Color.white.opacity(0.06))
-                        .glassBackground(Capsule())
-                }
-            }
-    }
-}
-
-/// The glass row under the chevron: flash, aspect ratio, exposure, timer.
-struct ControlsRow: View {
-    @Environment(CameraManager.self) var camera
-    @EnvironmentObject var store: LensStore
-    @Binding var panel: CameraView.Panel
-
-    var body: some View {
-        HStack(spacing: 0) {
-            if camera.mode != .pano {
-                FlashButton(glass: false).frame(maxWidth: .infinity)
-            }
-            if camera.mode == .photo {
-                Button {
-                    store.photoAspect = store.photoAspect.next
-                } label: {
-                    Text(store.photoAspect.rawValue)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(store.photoAspect == .fourThree ? .white : .yellow)
-                        .frame(width: 48, height: 30)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity)
-            }
-            Button {
-                withAnimation(.snappy(duration: 0.25)) { panel = .exposure }
-            } label: {
-                Image(systemName: "plusminus.circle")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundColor(camera.exposureBias != 0 ? .yellow : .white)
-                    .frame(width: 40, height: 40)
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity)
-            if camera.mode.hasSelfTimer {
-                Button {
-                    store.photoTimer = store.photoTimer == 0 ? 3 : store.photoTimer == 3 ? 10 : 0
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "timer")
-                        if store.photoTimer > 0 { Text("\(store.photoTimer)s") }
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(store.photoTimer > 0 ? .yellow : .white)
-                    .frame(height: 40)
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity)
-            }
-            if camera.mode == .video {
-                Button {
-                    store.hdrVideo.toggle()
-                } label: {
-                    Text("HDR")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(store.hdrVideo ? .yellow : .white)
-                        .strikethrough(!store.hdrVideo)
-                        .frame(height: 40)
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 44)
-        .glassBackground(Capsule())
-        .padding(.horizontal, 22)
-    }
-}
-
-struct ExposureSlider: View {
-    @Environment(CameraManager.self) var camera
-    @Binding var panel: CameraView.Panel
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Button {
-                withAnimation(.snappy(duration: 0.25)) { panel = .controls }
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.plain)
-            Text(String(format: "%+.1f", camera.exposureBias))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                .foregroundColor(.yellow)
-                .frame(width: 40)
-            Slider(
-                value: Binding(
-                    get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float(($0 * 10).rounded() / 10)) }
-                ),
-                in: -2...2
-            )
-            .tint(.yellow)
-            Button { camera.setExposureBias(0) } label: {
-                Text("0")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 32, height: 32)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
-        .glassBackground(Capsule())
-        .padding(.horizontal, 18)
-    }
-}
+// MARK: - Shutter row
 
 struct ShutterButton: View {
     @Environment(CameraManager.self) private var camera
@@ -831,93 +523,380 @@ struct ShutterButton: View {
     var body: some View {
         let video = camera.mode.isVideo
         let recording = camera.isRecording
-        let square = recording
         Button { camera.shutterPressed() } label: {
             ZStack {
                 Circle()
-                    .stroke(Color.white, lineWidth: 4)
+                    .strokeBorder(CameraStyle.ring, lineWidth: 5)
                     .frame(width: 80, height: 80)
                 if video || recording {
-                    RoundedRectangle(cornerRadius: square ? 7 : 33, style: .continuous)
-                        .fill(Color.red)
-                        .frame(width: square ? 32 : 66, height: square ? 32 : 66)
+                    RoundedRectangle(cornerRadius: recording ? 8 : 34, style: .continuous)
+                        .fill(CameraStyle.red)
+                        .frame(width: recording ? 30 : 67, height: recording ? 30 : 67)
                 } else {
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 66, height: 66)
+                        .frame(width: 67, height: 67)
                 }
             }
+            .frame(width: 84, height: 84)
+            .contentShape(Circle())
             .animation(.snappy(duration: 0.22), value: recording)
             .animation(.snappy(duration: 0.22), value: video)
         }
-        .buttonStyle(ShutterButtonStyle())
+        .buttonStyle(PressStyle())
         .disabled(camera.activeLens == nil)
         .sensoryFeedback(.impact(weight: .medium), trigger: recording)
     }
 }
 
-struct ShutterButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-/// Last photo / video. Hidden while filming.
-struct LeftSlot: View {
-    @Environment(CameraManager.self) private var camera
+/// Right of the shutter: the ⋯ controls button — or, while filming, a button for a still photo.
+struct ShutterSideButton: View {
+    @Environment(CameraManager.self) var camera
+    let openPanel: () -> Void
 
     var body: some View {
         if camera.isRecording {
-            Color.clear.frame(width: 54, height: 54)
+            Button { camera.capture() } label: {
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 33, height: 33)
+                    .frame(width: 47, height: 47)
+                    .glassBackground(Circle(), tint: CameraStyle.button, interactive: true)
+            }
+            .buttonStyle(PressStyle())
         } else {
-            Button {
-                if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) }
-            } label: {
-                Group {
-                    if let thumb = camera.thumbnail {
-                        Image(uiImage: thumb).resizable().scaledToFill()
-                    } else {
-                        Color.white.opacity(0.06)
+            Button(action: openPanel) {
+                DotsIcon()
+                    .frame(width: 47, height: 47)
+                    .glassBackground(Circle(), tint: CameraStyle.button, interactive: true)
+            }
+            .buttonStyle(PressStyle())
+        }
+    }
+}
+
+/// Six dots, like Apple's controls button.
+struct DotsIcon: View {
+    var body: some View {
+        VStack(spacing: 3.5) {
+            ForEach(0..<2, id: \.self) { _ in
+                HStack(spacing: 3.5) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle().fill(Color.white).frame(width: 5.5, height: 5.5)
                     }
                 }
-                .frame(width: 50, height: 50)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .padding(2)
-                .glassBackground(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.plain)
         }
     }
 }
 
-/// Flip camera — or, while filming, a small shutter for a still photo.
-struct RightSlot: View {
-    @Environment(CameraManager.self) private var camera
+// MARK: - Bottom row
+
+struct ThumbnailButton: View {
+    @Environment(CameraManager.self) var camera
+    @Environment(PhotoLibrary.self) var library
+    let namespace: Namespace.ID
+    let open: () -> Void
 
     var body: some View {
-        if camera.isRecording {
-            if camera.mode == .video || camera.mode == .cinematic {
-                Button { camera.capture() } label: {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 40, height: 40)
-                        .frame(width: 54, height: 54)
-                        .glassBackground(Circle())
+        Button(action: open) {
+            Group {
+                if let thumb = camera.thumbnail ?? library.latestThumbnail {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    CameraStyle.button
                 }
-                .buttonStyle(ShutterButtonStyle())
-            } else {
-                Color.clear.frame(width: 54, height: 54)
             }
-        } else if camera.mode == .pano {
-            Color.clear.frame(width: 54, height: 54)
-        } else {
-            Button { camera.flip() } label: {
-                GlassIcon(systemName: "arrow.triangle.2.circlepath", size: 54)
-            }
-            .buttonStyle(.plain)
+            .frame(width: 46, height: 46)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+            )
+            .zoomSource(id: "thumbnail", in: namespace)
         }
+        .buttonStyle(PressStyle())
+    }
+}
+
+/// VIDEO | PHOTO in a glass capsule; the chosen mode sits in a lighter glass pill. Tap or swipe.
+struct ModeSwitcher: View {
+    @Environment(CameraManager.self) private var camera
+    @Namespace private var pill
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(CaptureMode.allCases) { mode in
+                let selected = camera.mode == mode
+                Text(mode.rawValue)
+                    .font(.system(size: 15, weight: .medium))
+                    .kerning(1.3)
+                    .foregroundColor(selected ? .yellow : .white.opacity(0.9))
+                    .padding(.horizontal, 18)
+                    .frame(height: 39)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(Color.white.opacity(0.05))
+                                .glassBackground(Capsule(), tint: Color(white: 0.24))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                                .matchedGeometryEffect(id: "pill", in: pill)
+                        }
+                    }
+                    .frame(width: 100)
+                    .contentShape(Rectangle())
+                    .onTapGesture { camera.setMode(mode) }
+            }
+        }
+        .padding(4)
+        .glassBackground(Capsule(), tint: CameraStyle.button)
+        .animation(.snappy(duration: 0.3), value: camera.mode)
+        .gesture(
+            DragGesture(minimumDistance: 12).onEnded { value in
+                if value.translation.width < -25 {
+                    camera.swipeMode(towardsRight: false)
+                } else if value.translation.width > 25 {
+                    camera.swipeMode(towardsRight: true)
+                }
+            }
+        )
+        .sensoryFeedback(.selection, trigger: camera.mode)
+    }
+}
+
+// MARK: - Controls card
+
+/// The card from the ⋯ button: a 3-column grid of round controls (photo: 3 rows, video: 2 rows).
+struct ControlPanel: View {
+    @Environment(CameraManager.self) var camera
+    @EnvironmentObject var store: LensStore
+    @Binding var panel: CameraView.Panel?
+    let bottomInset: CGFloat
+    let openSettings: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.white.opacity(0.3))
+                .frame(width: 38, height: 5)
+                .padding(.top, 12)
+            Group {
+                if panel == .exposure {
+                    ExposureControl(back: {
+                        withAnimation(.snappy(duration: 0.25)) { panel = .controls }
+                    })
+                } else {
+                    grid
+                }
+            }
+            .padding(.top, 33)
+            .padding(.bottom, bottomInset + 14)
+        }
+        .frame(maxWidth: .infinity)
+        .glassBackground(RoundedRectangle(cornerRadius: 36, style: .continuous), tint: CameraStyle.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
+        .gesture(
+            DragGesture(minimumDistance: 15).onEnded { value in
+                if value.translation.height > 50 {
+                    withAnimation(.snappy(duration: 0.28)) { panel = nil }
+                }
+            }
+        )
+    }
+
+    private var grid: some View {
+        let list = items
+        let rows = stride(from: 0, to: list.count, by: 3).map { Array(list[$0..<min($0 + 3, list.count)]) }
+        return VStack(spacing: 31) {
+            ForEach(rows.indices, id: \.self) { row in
+                HStack(spacing: 0) {
+                    ForEach(rows[row]) { item in
+                        PanelButton(item: item)
+                            .frame(maxWidth: .infinity)
+                    }
+                    ForEach(rows[row].count..<3, id: \.self) { _ in
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private var items: [PanelItem] {
+        let video = camera.mode.isVideo
+        var list: [PanelItem] = []
+        let flashOn = video ? camera.torchMode == .on : camera.flashMode != .off
+        let flashSymbol: String = {
+            if video { return camera.torchMode == .on ? "bolt.fill" : "bolt.slash.fill" }
+            switch camera.flashMode {
+            case .on: return "bolt.fill"
+            case .auto: return "bolt.badge.a.fill"
+            default: return "bolt.slash.fill"
+            }
+        }()
+        list.append(PanelItem(id: "FLASH", icon: .symbol(flashSymbol), active: flashOn,
+                              enabled: video ? camera.torchSupported : camera.flashSupported) { camera.cycleFlash() })
+        if video {
+            list.append(exposureItem)
+            list.append(PanelItem(id: "FORMAT", icon: .twoLines(store.videoResolution.rawValue, "\(store.videoFPS)"),
+                                  active: false) { store.cycleVideoFormat() })
+            list.append(PanelItem(id: "HDR", icon: .text("HDR"), active: store.hdrVideo, strike: !store.hdrVideo) {
+                store.hdrVideo.toggle()
+                camera.showToast(store.hdrVideo ? "HDR Video On" : "HDR Video Off")
+            })
+            list.append(PanelItem(id: "STABILIZE", icon: .symbol("figure.run"), active: store.enhancedStabilization) {
+                store.enhancedStabilization.toggle()
+                camera.showToast(store.enhancedStabilization ? "Enhanced Stabilization On" : "Standard Stabilization")
+            })
+        } else {
+            list.append(PanelItem(id: "LIVE", icon: .symbol(store.livePhoto ? "livephoto" : "livephoto.slash"),
+                                  active: store.livePhoto) { camera.toggleLive() })
+            list.append(PanelItem(id: "ASPECT", icon: .aspect(store.photoAspect.rawValue),
+                                  active: store.photoAspect != .fourThree) {
+                store.photoAspect = store.photoAspect.next
+            })
+            list.append(PanelItem(id: "TIMER", icon: store.photoTimer > 0 ? .text("\(store.photoTimer)s") : .symbol("timer"),
+                                  active: store.photoTimer > 0) {
+                store.photoTimer = store.photoTimer == 0 ? 3 : store.photoTimer == 3 ? 10 : 0
+            })
+            list.append(exposureItem)
+            list.append(PanelItem(id: "GRID", icon: .symbol("squareshape.split.3x3"), active: store.grid) {
+                store.grid.toggle()
+            })
+            list.append(PanelItem(id: "QUALITY", icon: .text(store.photoQuality.rawValue),
+                                  active: store.photoQuality != .max) { camera.cycleQuality() })
+            list.append(PanelItem(id: "FORMAT", icon: .text(store.photoFormat.rawValue),
+                                  active: store.photoFormat == .raw) { camera.cycleFormat() })
+        }
+        list.append(PanelItem(id: "SETTINGS", icon: .symbol("gearshape"), active: false, action: openSettings))
+        return list
+    }
+
+    private var exposureItem: PanelItem {
+        PanelItem(id: "EXPOSURE", icon: camera.exposureBias == 0 ? .symbol("plusminus") : .text(String(format: "%+.1f", camera.exposureBias)),
+                  active: camera.exposureBias != 0) {
+            withAnimation(.snappy(duration: 0.25)) { panel = .exposure }
+        }
+    }
+}
+
+struct PanelItem: Identifiable {
+    enum Icon {
+        case symbol(String)
+        case text(String)
+        case twoLines(String, String)
+        case aspect(String)
+    }
+
+    let id: String
+    let icon: Icon
+    let active: Bool
+    var enabled = true
+    var strike = false
+    let action: () -> Void
+}
+
+struct PanelButton: View {
+    let item: PanelItem
+
+    var body: some View {
+        Button(action: item.action) {
+            VStack(spacing: 9) {
+                icon
+                    .foregroundColor(item.active ? .yellow : .white)
+                    .frame(width: 68, height: 68)
+                    .background(Circle().fill(Color.black.opacity(0.42)))
+                Text(item.id)
+                    .font(.system(size: 13, weight: .regular))
+                    .kerning(1.6)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .foregroundColor(.white)
+                    .frame(height: 16)
+            }
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!item.enabled)
+        .opacity(item.enabled ? 1 : 0.4)
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch item.icon {
+        case .symbol(let name):
+            Image(systemName: name)
+                .font(.system(size: 25, weight: .regular))
+        case .text(let text):
+            Text(text)
+                .font(.system(size: text.count > 4 ? 16 : 20, weight: .medium))
+                .strikethrough(item.strike)
+        case .twoLines(let top, let bottom):
+            VideoFormatLabel(resolution: top, fps: Int(bottom) ?? 30, hdr: false, big: true)
+        case .aspect(let text):
+            ZStack {
+                Image(systemName: "viewfinder")
+                    .font(.system(size: 32, weight: .light))
+                Text(text)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+        }
+    }
+}
+
+/// Exposure slider, shown inside the controls card.
+struct ExposureControl: View {
+    @Environment(CameraManager.self) var camera
+    let back: () -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            HStack {
+                Button(action: back) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Color.black.opacity(0.42)))
+                }
+                .buttonStyle(PressStyle())
+                Spacer()
+                Text("EXPOSURE")
+                    .font(.system(size: 13, weight: .regular))
+                    .kerning(1.6)
+                    .foregroundColor(.white)
+                Spacer()
+                Text(String(format: "%+.1f", camera.exposureBias))
+                    .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.yellow)
+                    .frame(width: 40)
+            }
+            HStack(spacing: 14) {
+                Slider(
+                    value: Binding(
+                        get: { Double(camera.exposureBias) },
+                        set: { camera.setExposureBias(Float(($0 * 10).rounded() / 10)) }
+                    ),
+                    in: -2...2
+                )
+                .tint(.yellow)
+                Button { camera.setExposureBias(0) } label: {
+                    Text("0")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Color.black.opacity(0.42)))
+                }
+                .buttonStyle(PressStyle())
+            }
+        }
+        .padding(.horizontal, 22)
     }
 }
 

@@ -3,14 +3,32 @@ import SwiftUI
 /// Camera settings (Apple keeps these in the Settings app; here they're one tap away).
 struct SettingsView: View {
     @EnvironmentObject private var store: LensStore
+    @Environment(CameraManager.self) private var camera
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Photo") {
-                    Toggle("Grid", isOn: $store.grid)
-                    Toggle("Mirror Front Camera", isOn: $store.mirrorFront)
+                Section {
+                    Picker("Quality", selection: $store.photoQuality) {
+                        ForEach(PhotoQuality.allCases, id: \.self) { quality in
+                            Text(quality.title).tag(quality)
+                        }
+                    }
+                    Toggle("Prioritize Faster Shooting", isOn: $store.fasterShooting)
+                    Picker("Format", selection: $store.photoFormat) {
+                        ForEach(PhotoFormat.allCases, id: \.self) { format in
+                            Text(format.title).tag(format)
+                        }
+                    }
+                    Toggle("Live Photo", isOn: $store.livePhoto)
+                    Toggle("Lens Correction", isOn: $store.lensCorrection)
+                } header: {
+                    Text("Photo")
+                } footer: {
+                    Text("Maximum gives the most detail (Deep Fusion and Smart HDR). Faster Shooting lightens the processing only while you press the shutter quickly. ProRAW keeps all the detail for editing (big files, no aspect crop)"
+                         + (camera.rawSupported ? "." : "; this lens can't do it, so HEIF is used.")
+                         + " Lens Correction straightens the Ultra Wide's curved edges.")
                 }
 
                 Section {
@@ -28,18 +46,12 @@ struct SettingsView: View {
                 } header: {
                     Text("Video")
                 } footer: {
-                    Text("HDR records 10-bit HDR (HLG) video. Enhanced Stabilization is steadier but crops in and needs more power. If a lens can't do what you picked, the closest setting is used and the camera tells you.")
+                    Text("HDR records 10-bit HDR (HLG) video. Enhanced Stabilization is steadier but crops in. If a lens can't do what you picked, the closest setting is used and the camera tells you.")
                 }
 
-                Section {
-                    Picker("Slo-mo", selection: $store.sloMoFPS) {
-                        Text("1080p at 120 fps").tag(120)
-                        Text("1080p at 240 fps").tag(240)
-                    }
-                } header: {
-                    Text("Slo-mo")
-                } footer: {
-                    Text("If a lens can't film that fast, the fastest speed it can do is used.")
+                Section("Composition") {
+                    Toggle("Grid", isOn: $store.grid)
+                    Toggle("Mirror Front Camera", isOn: $store.mirrorFront)
                 }
 
                 Section {
@@ -48,14 +60,9 @@ struct SettingsView: View {
                     } label: {
                         Label("Lens Lab", systemImage: "camera.aperture")
                     }
-                } footer: {
-                    Text("Test each lens and choose how it runs. Use it if a lens shows a black or frozen picture.")
-                }
-
-                Section {
                     Toggle("Show camera info on screen", isOn: $store.showInfo)
                 } footer: {
-                    Text("Shows which lens and sensor mode are in use.")
+                    Text("Lens Lab tests each lens and chooses how it runs. Use it if a lens shows a black or frozen picture.")
                 }
             }
             .navigationTitle("Settings")
@@ -65,6 +72,12 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        .onChange(of: store.photoFormat) { _, format in
+            if format == .raw, store.livePhoto { store.livePhoto = false }
+        }
+        .onChange(of: store.livePhoto) { _, live in
+            if live, store.photoFormat == .raw { store.photoFormat = .heif }
         }
     }
 }

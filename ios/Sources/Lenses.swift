@@ -81,36 +81,59 @@ enum LensKind: String, CaseIterable, Identifiable {
     }
 }
 
-/// The modes, in Apple's order.
+/// The two modes, in Apple's order.
 enum CaptureMode: String, CaseIterable, Identifiable {
-    case timelapse = "TIME-LAPSE"
-    case slomo = "SLO-MO"
-    case cinematic = "CINEMATIC"
     case video = "VIDEO"
     case photo = "PHOTO"
-    case portrait = "PORTRAIT"
-    case pano = "PANO"
 
     var id: String { rawValue }
+    var isVideo: Bool { self == .video }
+}
 
-    /// How the camera session has to be built for this mode.
-    enum Pipeline: Equatable { case photo, movie, timelapse, pano }
+/// File type of photos.
+enum PhotoFormat: String, CaseIterable {
+    case heif = "HEIF"
+    case jpeg = "JPEG"
+    case raw = "RAW"
 
-    var pipeline: Pipeline {
+    var title: String {
         switch self {
-        case .photo, .portrait: return .photo
-        case .video, .slomo, .cinematic: return .movie
-        case .timelapse: return .timelapse
-        case .pano: return .pano
+        case .heif: return "HEIF · High Efficiency"
+        case .jpeg: return "JPEG · Most Compatible"
+        case .raw: return "Apple ProRAW"
+        }
+    }
+}
+
+/// How much processing each photo gets: more detail, or a faster shutter.
+enum PhotoQuality: String, CaseIterable {
+    case max = "MAX"
+    case balanced = "BAL"
+    case fast = "FAST"
+
+    var title: String {
+        switch self {
+        case .max: return "Maximum"
+        case .balanced: return "Balanced"
+        case .fast: return "Fastest"
         }
     }
 
-    /// Records a video (red shutter, 16:9 viewfinder, video light).
-    var isVideo: Bool { pipeline == .movie || pipeline == .timelapse }
-    /// Can take still photos (the shutter, or the small button while filming).
-    var usesPhotoOutput: Bool { self == .photo || self == .portrait || self == .video || self == .cinematic }
-    var recordsSound: Bool { pipeline == .movie }
-    var hasSelfTimer: Bool { pipeline == .photo }
+    var av: AVCapturePhotoOutput.QualityPrioritization {
+        switch self {
+        case .max: return .quality
+        case .balanced: return .balanced
+        case .fast: return .speed
+        }
+    }
+
+    var next: PhotoQuality {
+        switch self {
+        case .max: return .balanced
+        case .balanced: return .fast
+        case .fast: return .max
+        }
+    }
 }
 
 enum PhotoAspect: String, CaseIterable {
@@ -217,8 +240,14 @@ final class LensStore: ObservableObject {
     @Published var videoResolution: VideoResolution { didSet { save(videoResolution.rawValue, "videoResolution") } }
     @Published var videoFPS: Int { didSet { save(videoFPS, "videoFPS") } }
     @Published var photoAspect: PhotoAspect { didSet { save(photoAspect.rawValue, "photoAspect") } }
-    @Published var sloMoFPS: Int { didSet { save(sloMoFPS, "sloMoFPS") } }
     @Published var enhancedStabilization: Bool { didSet { save(enhancedStabilization, "enhancedStabilization") } }
+    @Published var photoFormat: PhotoFormat { didSet { save(photoFormat.rawValue, "photoFormat") } }
+    @Published var photoQuality: PhotoQuality { didSet { save(photoQuality.rawValue, "photoQuality") } }
+    @Published var livePhoto: Bool { didSet { save(livePhoto, "livePhoto") } }
+    /// Apple's "Prioritize Faster Shooting": lighter processing when you shoot quickly.
+    @Published var fasterShooting: Bool { didSet { save(fasterShooting, "fasterShooting") } }
+    /// Straightens the Ultra Wide's curved edges.
+    @Published var lensCorrection: Bool { didSet { save(lensCorrection, "lensCorrection") } }
     /// Self-timer in seconds (0 = off). Not remembered between launches, like Apple's Camera.
     @Published var photoTimer = 0
 
@@ -236,8 +265,21 @@ final class LensStore: ObservableObject {
         videoResolution = VideoResolution(rawValue: defaults.string(forKey: "videoResolution") ?? "") ?? .hd
         videoFPS = defaults.object(forKey: "videoFPS") as? Int ?? 30
         photoAspect = PhotoAspect(rawValue: defaults.string(forKey: "photoAspect") ?? "") ?? .fourThree
-        sloMoFPS = defaults.object(forKey: "sloMoFPS") as? Int ?? 240
         enhancedStabilization = defaults.bool(forKey: "enhancedStabilization")
+        photoFormat = PhotoFormat(rawValue: defaults.string(forKey: "photoFormat") ?? "") ?? .heif
+        photoQuality = PhotoQuality(rawValue: defaults.string(forKey: "photoQuality") ?? "") ?? .max
+        livePhoto = defaults.bool(forKey: "livePhoto")
+        fasterShooting = defaults.object(forKey: "fasterShooting") as? Bool ?? true
+        lensCorrection = defaults.object(forKey: "lensCorrection") as? Bool ?? true
+    }
+
+    /// HD 30 → HD 60 → 4K 24 → 4K 30 → 4K 60 → HD 24 → …
+    func cycleVideoFormat() {
+        let options: [(VideoResolution, Int)] = [(.hd, 30), (.hd, 60), (.uhd, 24), (.uhd, 30), (.uhd, 60), (.hd, 24)]
+        let index = options.firstIndex { $0.0 == videoResolution && $0.1 == videoFPS } ?? -1
+        let next = options[(index + 1) % options.count]
+        videoResolution = next.0
+        videoFPS = next.1
     }
 
     private func save(_ value: Any, _ key: String) {
