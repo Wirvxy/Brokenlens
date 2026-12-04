@@ -26,6 +26,8 @@ struct CapturePlan: Equatable {
     let fastShooting: Bool
     /// Photo mode: look for QR codes in the picture.
     let scanCodes: Bool
+    /// Auto Macro (telephoto, Photo mode): live frames go to the blur check.
+    let focusCheck: Bool
 
     /// True when only zoom / torch / HEIF↔JPEG differ, which can change without rebuilding the session.
     func sameSetup(as other: CapturePlan) -> Bool {
@@ -36,7 +38,7 @@ struct CapturePlan: Equatable {
             return video == other.video && enhancedStabilization == other.enhancedStabilization
         }
         return live == other.live && (format == .raw) == (other.format == .raw) && fastShooting == other.fastShooting
-            && scanCodes == other.scanCodes
+            && scanCodes == other.scanCodes && focusCheck == other.focusCheck
     }
 }
 
@@ -156,6 +158,10 @@ final class CameraManager {
     @ObservationIgnored private var macroEnteredAt: Date?
     @ObservationIgnored private var macroCooldownUntil = Date.distantPast
     @ObservationIgnored private var macroExits: [Date] = []
+    @ObservationIgnored private var blurSince: Date?
+    @ObservationIgnored private var sharpSince: Date?
+    @ObservationIgnored private var tickLens: LensKind?
+    @ObservationIgnored private var lensSince = Date()
 
     private struct Configured {
         let aspect: CGFloat
@@ -314,7 +320,8 @@ final class CameraManager {
             live: live,
             lensCorrection: store.lensCorrection,
             fastShooting: store.fasterShooting,
-            scanCodes: photo && store.scanCodes
+            scanCodes: photo && store.scanCodes,
+            focusCheck: photo && lens == .telephoto && store.autoMacro && usableBackLenses.contains(.ultraWide)
         )
     }
 
@@ -892,7 +899,10 @@ final class CameraManager {
         // Only the outputs this mode needs: every extra one costs smoothness.
         setOutput(photoOutput, attached: true)
         setOutput(movieOutput, attached: plan.mode.isVideo)
-        setOutput(videoOutput, attached: plan.monitor)
+        // Auto Macro looks at the 3× picture to tell when it's too close to focus (off after a camera error).
+        let focusCheck = plan.focusCheck && !plan.monitor && photoSafeLevel < 1
+        monitor.setFocusCheck(focusCheck)
+        setOutput(videoOutput, attached: plan.monitor || focusCheck)
         // QR codes: off after a camera error (one less thing for the camera to run).
         let scan = plan.mode == .photo && plan.scanCodes && !plan.monitor && photoSafeLevel < 1
         setOutput(metadataOutput, attached: scan)
@@ -1796,6 +1806,8 @@ final class CameraManager {
         macroEnteredAt = on ? Date() : nil
         nearSince = nil
         farSince = nil
+        blurSince = nil
+        sharpSince = nil
         focusSamples.removeAll()
         UISelectionFeedbackGenerator().selectionChanged()
         applyCurrentPlan()
@@ -1808,6 +1820,8 @@ final class CameraManager {
         macroExits = []
         nearSince = nil
         farSince = nil
+        blurSince = nil
+        sharpSince = nil
         focusSamples.removeAll()
         if macroActive {
             macroActive = false
@@ -1816,10 +1830,9 @@ final class CameraManager {
     }
 
     func macroSettingChanged() {
-        if !store.autoMacro, macroActive {
-            resetMacro()
-            applyCurrentPlan()
-        }
+        if !store.autoMacro, macroActive { resetMacro() }
+        // The 3× blur check (live frames) starts or stops with the setting.
+        applyCurrentPlan()
     }
 
     /// Where the Ultra Wide focuses for a subject about 1.6× farther than the telephoto's closest
@@ -1831,12 +1844,32 @@ final class CameraManager {
         return min(0.97, max(0.8, 1 - wideMin / (teleMin * 1.6)))
     }
 
-    /// Four times a second. Apps can't read how far away the subject is, so the telephoto's focus tells:
-    /// it sits at (or near) its closest setting, or keeps hunting there without settling → too close.
+    /// Four times a second. Apps can't read how far away the subject is, so the 3× picture tells:
+    /// it stays blurry although the telephoto has focused (or keeps trying) → too close for it.
+    /// On the Ultra Wide, its focus position tells when the subject is far enough again.
     private func macroTick() {
+        let now = Date()
+        if activeLens != tickLens {
+            tickLens = activeLens
+            lensSince = now
+        }
+        let tele = devices[.telephoto]
+        let checking = appliedPlan?.focusCheck == true && activeLens == .telephoto && tele != nil
+        if checking, let tele {
+            let point = tele.isFocusPointOfInterestSupported ? tele.focusPointOfInterest : CGPoint(x: 0.5, y: 0.5)
+            monitor.setFocusRegion(point: point, zoom: tele.videoZoomFactor)
+        }
+        let reading = checking ? monitor.latestSharpness() : nil
+
         if store.showInfo, let lens = activeLens, let device = devices[lens] {
-            let text = String(format: "focus %.2f", device.lensPosition)
-                + (device.isAdjustingFocus ? " ⟳" : "") + (macroActive ? " · macro" : "")
+            var text = String(format: "focus %.2f", device.lensPosition)
+            if device.isAdjustingFocus { text += " ⟳" }
+            if let reading {
+                text += reading.value.map { String(format: " · sharp %.3f", $0) } ?? " · sharp –"
+            }
+            if macroActive {
+                text += manualMacro ? " · macro" : String(format: " · macro until %.2f", macroExitPosition)
+            }
             if text != focusReadout { focusReadout = text }
         } else if !focusReadout.isEmpty {
             focusReadout = ""
@@ -1849,13 +1882,53 @@ final class CameraManager {
         guard eligible else {
             nearSince = nil
             farSince = nil
+            blurSince = nil
+            sharpSince = nil
             focusSamples.removeAll()
             return
         }
-        let now = Date()
         if !macroActive {
-            guard activeLens == .telephoto, let tele = devices[.telephoto], !macroOffByUser, now >= macroCooldownUntil,
+            // Long-press AE/AF Lock (focus locked) is left alone.
+            guard activeLens == .telephoto, let tele, now >= macroCooldownUntil,
+                  now.timeIntervalSince(lensSince) >= 0.6,
                   tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus else {
+                nearSince = nil
+                blurSince = nil
+                sharpSince = nil
+                focusSamples.removeAll()
+                return
+            }
+            if checking {
+                guard let reading else { return } // no fresh frame yet
+                let value = reading.value
+                // You turned macro off, then the 3× got sharp again (moved away): Auto Macro may come back.
+                if macroOffByUser, let value, value >= 0.05 {
+                    if sharpSince == nil { sharpSince = now }
+                    if let since = sharpSince, now.timeIntervalSince(since) >= 2 {
+                        macroOffByUser = false
+                        macroExits = []
+                        sharpSince = nil
+                    }
+                } else {
+                    sharpSince = nil
+                }
+                // Blurry while focused somewhere near (or still searching) — not a far-away blur like fog.
+                let blurry = value.map { $0 < 0.03 } ?? false
+                let near = tele.isAdjustingFocus || tele.lensPosition <= 0.7
+                if blurry, near, !macroOffByUser {
+                    if blurSince == nil { blurSince = now }
+                } else {
+                    blurSince = nil
+                }
+                if let since = blurSince, now.timeIntervalSince(since) >= 1.0 {
+                    manualMacro = false
+                    setMacro(true)
+                }
+                return
+            }
+
+            // No live frames to look at (Video mode): judge by the focus alone.
+            guard !macroOffByUser else {
                 nearSince = nil
                 focusSamples.removeAll()
                 return
@@ -1896,10 +1969,10 @@ final class CameraManager {
             }
             if let since = farSince, now.timeIntervalSince(since) >= 1.5 {
                 setMacro(false)
-                macroCooldownUntil = now.addingTimeInterval(4)
+                macroCooldownUntil = now.addingTimeInterval(3)
                 macroExits = macroExits.filter { now.timeIntervalSince($0) < 30 } + [now]
                 // It keeps flipping back and forth: leave it to the flower button.
-                if macroExits.count >= 2 { macroOffByUser = true }
+                if macroExits.count >= 3 { macroOffByUser = true }
             }
         }
     }
