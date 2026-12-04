@@ -115,9 +115,12 @@ struct PhotoViewer: View {
         VStack(spacing: 0) {
             HStack(alignment: .center) {
                 Button { dismiss() } label: {
-                    GlassIcon(systemName: "xmark", size: 42)
+                    GlassIcon(systemName: "xmark", size: 44)
+                        .padding(6)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(-6)
                 Spacer()
                 if let asset = currentAsset, let date = asset.creationDate {
                     VStack(spacing: 1) {
@@ -155,14 +158,17 @@ struct PhotoViewer: View {
                             }
                         }
                         .frame(width: 64, height: 50)
+                        .contentShape(Rectangle())
                     }
                     Button { library.toggleFavorite(asset) } label: {
                         Image(systemName: asset.isFavorite ? "heart.fill" : "heart")
                             .frame(width: 64, height: 50)
+                            .contentShape(Rectangle())
                     }
                     Button { delete(asset) } label: {
                         Image(systemName: "trash")
                             .frame(width: 64, height: 50)
+                            .contentShape(Rectangle())
                     }
                 }
                 .font(.system(size: 19, weight: .medium))

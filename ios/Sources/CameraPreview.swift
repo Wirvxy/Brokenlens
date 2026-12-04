@@ -13,6 +13,10 @@ final class PreviewUIView: UIView {
     var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)?
     var onSwipe: ((Bool) -> Void)?                  // true = finger moved to the right
     var onShutter: (() -> Void)?                    // volume buttons
+    var onExposureDrag: ((CGFloat, UIGestureRecognizer.State) -> Void)?   // vertical slide after a tap
+    /// True while the focus square is on screen: then an up/down slide sets the exposure.
+    var exposureDragEnabled = false
+    private let exposurePan = UIPanGestureRecognizer()
     private var volumeInteraction: UIInteraction?
 
     /// Volume buttons only take pictures while the camera is on screen (not in the viewer or Settings).
@@ -41,6 +45,9 @@ final class PreviewUIView: UIView {
             swipe.direction = direction
             addGestureRecognizer(swipe)
         }
+        exposurePan.addTarget(self, action: #selector(handleExposurePan(_:)))
+        exposurePan.maximumNumberOfTouches = 1
+        addGestureRecognizer(exposurePan)
 
         // Volume buttons take the photo / start and stop video, like Apple's Camera.
         if #available(iOS 17.2, *) {
@@ -77,6 +84,21 @@ final class PreviewUIView: UIView {
     @objc private func handleSwipe(_ gesture: UISwipeGestureRecognizer) {
         onSwipe?(gesture.direction == .right)
     }
+
+    @objc private func handleExposurePan(_ gesture: UIPanGestureRecognizer) {
+        onExposureDrag?(gesture.translation(in: self).y, gesture.state)
+    }
+
+    /// The exposure slide only starts on a mostly up/down move while the focus square is shown,
+    /// so left/right swipes still change the mode.
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === exposurePan {
+            guard exposureDragEnabled else { return false }
+            let velocity = exposurePan.velocity(in: self)
+            return abs(velocity.y) > abs(velocity.x)
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
 }
 
 struct CameraPreview: UIViewRepresentable {
@@ -88,6 +110,8 @@ struct CameraPreview: UIViewRepresentable {
     var onSwipe: ((Bool) -> Void)? = nil
     var onShutter: (() -> Void)? = nil
     var volumeShutter = true
+    var exposureDrag = false
+    var onExposureDrag: ((CGFloat, UIGestureRecognizer.State) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
@@ -109,5 +133,7 @@ struct CameraPreview: UIViewRepresentable {
         view.onSwipe = onSwipe
         view.onShutter = onShutter
         view.volumeShutterEnabled = volumeShutter
+        view.exposureDragEnabled = exposureDrag
+        view.onExposureDrag = onExposureDrag
     }
 }

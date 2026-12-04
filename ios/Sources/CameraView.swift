@@ -191,54 +191,171 @@ struct Viewfinder: View {
     let volumeShutter: Bool
     let openSettings: () -> Void
     @State var focusPoint: CGPoint?
-    @State var focusID = 0
+    @State var focusTap = 0        // every tap pops in a fresh square
+    @State var focusTimer = 0      // cancels older fade-out timers
+    @State var focusDim = false
+    @State var dragging = false
+    @State var dragStart: Float = 0
+    @State var zeroTicks = 0
 
     var body: some View {
-        ZStack {
-            Color.black
-            // The Lens Lab shows its own preview; only one is on screen at a time.
-            if !camera.labActive {
-                CameraPreview(
-                    session: camera.session,
-                    onLayer: { camera.attach($0) },
-                    onTap: { viewPoint, devicePoint in
-                        camera.focus(at: devicePoint)
-                        showFocus(at: viewPoint)
-                    },
-                    onLongPress: { viewPoint, devicePoint in
-                        camera.lockFocusAndExposure(at: devicePoint)
-                        showFocus(at: viewPoint)
-                    },
-                    onPinch: { scale, state in camera.pinch(scale: scale, state: state) },
-                    onSwipe: { camera.swipeMode(towardsRight: $0) },
-                    onShutter: { camera.shutterPressed() },
-                    volumeShutter: volumeShutter
-                )
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                // The Lens Lab shows its own preview; only one is on screen at a time.
+                if !camera.labActive {
+                    CameraPreview(
+                        session: camera.session,
+                        onLayer: { camera.attach($0) },
+                        onTap: { viewPoint, devicePoint in
+                            camera.focus(at: devicePoint)
+                            showFocus(at: viewPoint)
+                        },
+                        onLongPress: { viewPoint, devicePoint in
+                            camera.lockFocusAndExposure(at: devicePoint)
+                            showFocus(at: viewPoint)
+                        },
+                        onPinch: { scale, state in camera.pinch(scale: scale, state: state) },
+                        onSwipe: { camera.swipeMode(towardsRight: $0) },
+                        onShutter: { camera.shutterPressed() },
+                        volumeShutter: volumeShutter,
+                        exposureDrag: focusPoint != nil,
+                        onExposureDrag: { dy, state in exposureDrag(dy, state) }
+                    )
+                }
+                if grid { GridOverlay() }
+                if let point = focusPoint {
+                    FocusIndicator(bias: camera.tapBias, dragging: dragging,
+                                   sunOnLeft: point.x > geo.size.width - 70)
+                        .opacity(focusDim && !dragging ? 0.5 : 1)
+                        .position(point)
+                        .id(focusTap)
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 1.35).combined(with: .opacity))
+                }
+                SwitchCover()
+                BlinkCover()
+                CountdownOverlay()
+                StatusOverlay(openSettings: openSettings)
             }
-            if grid { GridOverlay() }
-            if let point = focusPoint {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(Color.yellow, lineWidth: 1.5)
-                    .frame(width: 76, height: 76)
-                    .position(point)
-                    .allowsHitTesting(false)
-                    .transition(.scale(scale: 1.3).combined(with: .opacity))
-            }
-            SwitchCover()
-            BlinkCover()
-            CountdownOverlay()
-            StatusOverlay(openSettings: openSettings)
         }
         .clipped()
+        .onChange(of: camera.focusResets) { hideFocus() }
+        .sensoryFeedback(.selection, trigger: zeroTicks)
     }
 
+    /// Apple's tap: a yellow square pops in, then dims; it goes away when the scene changes.
     private func showFocus(at point: CGPoint) {
-        focusID += 1
-        let id = focusID
-        withAnimation(.snappy(duration: 0.2)) { focusPoint = point }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            if focusID == id { withAnimation(.easeOut(duration: 0.2)) { focusPoint = nil } }
+        withAnimation(.snappy(duration: 0.22)) {
+            focusTap += 1
+            focusPoint = point
+            focusDim = false
         }
+        scheduleFade()
+    }
+
+    private func scheduleFade() {
+        focusTimer += 1
+        let id = focusTimer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard focusTimer == id, !dragging else { return }
+            withAnimation(.easeOut(duration: 0.4)) { focusDim = true }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            // A square whose sun was moved stays (dimmed) so you can see the exposure is changed.
+            guard focusTimer == id, !dragging, !camera.aeafLocked, camera.tapBias == 0 else { return }
+            withAnimation(.easeOut(duration: 0.3)) { focusPoint = nil }
+        }
+    }
+
+    private func hideFocus() {
+        guard focusPoint != nil, !dragging, !camera.aeafLocked else { return }
+        focusTimer += 1
+        withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil }
+    }
+
+    /// After a tap, sliding a finger up or down anywhere on the picture moves the sun:
+    /// up = brighter, down = darker. It changes the sensor's real exposure, like Apple's Camera.
+    private func exposureDrag(_ dy: CGFloat, _ state: UIGestureRecognizer.State) {
+        switch state {
+        case .began:
+            dragStart = camera.tapBias
+            focusTimer += 1
+            withAnimation(.easeOut(duration: 0.15)) {
+                dragging = true
+                focusDim = false
+            }
+        case .changed:
+            let before = camera.tapBias
+            camera.setTapBias(dragStart - Float(dy / 70))
+            let after = camera.tapBias
+            if (before > 0 && after <= 0) || (before < 0 && after >= 0) { zeroTicks += 1 }
+        default:
+            withAnimation(.easeOut(duration: 0.25)) { dragging = false }
+            scheduleFade()
+        }
+    }
+}
+
+/// The yellow focus square with the exposure sun beside it (and its line while you slide).
+struct FocusIndicator: View {
+    let bias: Float
+    let dragging: Bool
+    let sunOnLeft: Bool
+
+    private let side: CGFloat = 76
+    private let track: CGFloat = 75
+
+    var body: some View {
+        let sunY = min(max(CGFloat(-bias) * 25, -track), track)
+        let topLength = max(0, sunY - 14 + track)
+        let bottomLength = max(0, track - sunY - 14)
+        ZStack {
+            FocusSquare()
+                .stroke(Color.yellow, lineWidth: 1.2)
+                .frame(width: side, height: side)
+            ZStack {
+                if dragging {
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(width: 1, height: topLength)
+                        .offset(y: -track + topLength / 2)
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(width: 1, height: bottomLength)
+                        .offset(y: track - bottomLength / 2)
+                    Text(String(format: "%+.1f", bias))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(.yellow)
+                        .fixedSize()
+                        .offset(x: sunOnLeft ? -24 : 24, y: sunY)
+                }
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundColor(.yellow)
+                    .offset(y: sunY)
+            }
+            .frame(width: 24, height: track * 2)
+            .offset(x: sunOnLeft ? -(side / 2 + 19) : side / 2 + 19)
+        }
+        .shadow(color: .black.opacity(0.3), radius: 1)
+    }
+}
+
+/// A square with small ticks in the middle of each side, like Apple's focus box.
+struct FocusSquare: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect)
+        let tick: CGFloat = 6
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.minY + tick))
+        path.move(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY - tick))
+        path.move(to: CGPoint(x: rect.minX, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.minX + tick, y: rect.midY))
+        path.move(to: CGPoint(x: rect.maxX, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.maxX - tick, y: rect.midY))
+        return path
     }
 }
 
@@ -496,7 +613,7 @@ struct ZoomControl: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             ForEach(presets, id: \.self) { preset in
                 let active = preset == activePreset
                 Button { onSelect(preset) } label: {
@@ -506,6 +623,10 @@ struct ZoomControl: View {
                         .contentTransition(.numericText())
                         .frame(width: active ? 38 : 30, height: active ? 38 : 30)
                         .glassBackground(Circle(), tint: CameraStyle.button, interactive: true)
+                        // A finger-sized tap area around each small circle.
+                        .padding(.horizontal, 4)
+                        .frame(height: 46)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
             }

@@ -61,7 +61,12 @@ final class CameraManager {
     private(set) var rawSupported = false
     var flashMode: AVCaptureDevice.FlashMode = .off
     private(set) var torchMode: AVCaptureDevice.TorchMode = .off
+    /// Exposure compensation from the controls card (stays until you change it).
     private(set) var exposureBias: Float = 0
+    /// The sun next to the focus square (resets on the next tap, like Apple's Camera).
+    private(set) var tapBias: Float = 0
+    /// Goes up when the focus square should disappear (the scene changed or the lens switched).
+    private(set) var focusResets = 0
     private(set) var aeafLocked = false
     private(set) var switching = false
     private(set) var isRecording = false
@@ -454,10 +459,25 @@ final class CameraManager {
         let clamped = min(max(value, -2), 2)
         guard clamped != exposureBias else { return }
         exposureBias = clamped
+        applyBias()
+    }
+
+    /// The sun slider: ±3 stops on top of the controls-card setting.
+    func setTapBias(_ value: Float) {
+        let stepped = (min(max(value, -3), 3) * 20).rounded() / 20
+        guard stepped != tapBias else { return }
+        tapBias = stepped
+        applyBias()
+    }
+
+    /// Both settings drive the sensor's real exposure (Apple's exposure target bias): the camera
+    /// changes shutter speed and ISO, so the photo comes out exactly as bright as the preview.
+    private func applyBias() {
+        let total = exposureBias + tapBias
         sessionQueue.async {
-            self.sessionBias = clamped
+            self.sessionBias = total
             guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
-            device.setExposureTargetBias(min(max(clamped, device.minExposureTargetBias), device.maxExposureTargetBias),
+            device.setExposureTargetBias(min(max(total, device.minExposureTargetBias), device.maxExposureTargetBias),
                                          completionHandler: nil)
             device.unlockForConfiguration()
         }
@@ -471,35 +491,55 @@ final class CameraManager {
     /// Tap: focus and expose there, then go back to automatic when the scene changes.
     func focus(at devicePoint: CGPoint) {
         aeafLocked = false
-        setPointOfInterest(devicePoint, followScene: true)
+        if tapBias != 0 {
+            tapBias = 0
+            applyBias()
+        }
+        setPointOfInterest(devicePoint, lock: false)
     }
 
     /// Long press: AE/AF LOCK — focus and exposure stay put until the next tap.
     func lockFocusAndExposure(at devicePoint: CGPoint) {
         aeafLocked = true
-        setPointOfInterest(devicePoint, followScene: false)
+        if tapBias != 0 {
+            tapBias = 0
+            applyBias()
+        }
+        setPointOfInterest(devicePoint, lock: true)
     }
 
-    private func setPointOfInterest(_ devicePoint: CGPoint, followScene: Bool) {
+    /// Like Apple's Camera: a tap focuses there once and keeps metering the light at that spot
+    /// (so it still follows the light); AE/AF LOCK measures once and then holds everything.
+    private func setPointOfInterest(_ devicePoint: CGPoint, lock: Bool) {
         let lockedFocus = activeProfile?.focus == .locked
         sessionQueue.async {
             guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
-            // .autoFocus / .autoExpose adjust once and then hold (lock) by themselves.
             if !lockedFocus, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
                 device.focusPointOfInterest = devicePoint
                 device.focusMode = .autoFocus
             }
-            if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
-                device.exposurePointOfInterest = devicePoint
-                device.exposureMode = .autoExpose
+            if device.isExposurePointOfInterestSupported {
+                let mode: AVCaptureDevice.ExposureMode = lock ? .autoExpose : .continuousAutoExposure
+                if device.isExposureModeSupported(mode) {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = mode
+                } else if device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = .autoExpose
+                }
             }
-            device.isSubjectAreaChangeMonitoringEnabled = followScene
+            device.isSubjectAreaChangeMonitoringEnabled = !lock
             device.unlockForConfiguration()
         }
     }
 
     private func resetFocusToContinuous() {
         guard !aeafLocked else { return }
+        focusResets += 1
+        if tapBias != 0 {
+            tapBias = 0
+            applyBias()
+        }
         let autoFocus = activeProfile?.focus == .auto
         sessionQueue.async {
             guard let device = self.deviceInput?.device, (try? device.lockForConfiguration()) != nil else { return }
@@ -1133,6 +1173,12 @@ final class CameraManager {
                 rawSupported = result.raw
             }
             if aeafLocked { aeafLocked = false }
+            // A new lens starts metering the whole picture again: the focus square goes away.
+            focusResets += 1
+            if tapBias != 0 {
+                tapBias = 0
+                applyBias()
+            }
             refreshRotation(for: plan.lens)
             if let video = result.video, video != plan.video, !labActive {
                 showToast("\(plan.video.label) isn't available on the \(plan.lens.name) · using \(video.label)")

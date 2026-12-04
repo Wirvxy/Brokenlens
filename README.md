@@ -22,7 +22,9 @@ Liquid Glass controls (frosted glass on iOS 17-18).
   (swipe, pinch/double-tap zoom, play, share, favorite, delete). The camera stays live behind it,
   and the photos on each side are loaded in advance
 - Heat guard: when the phone gets hot, 60 fps drops to 30 so the picture stays smooth
-- Tap to focus, long-press for AE/AF lock, volume buttons as shutter (iOS 17.2+)
+- Tap to focus like Apple's Camera: a yellow square with a sun; slide up or down to make the
+  picture brighter or darker (real sensor exposure). Long-press for AE/AF lock,
+  volume buttons as shutter (iOS 17.2+)
 - Lens Lab (in Settings): tests every lens and mode and remembers what works
 
 Not possible in third-party apps: Night mode, Photographic Styles and seamless lens switching.

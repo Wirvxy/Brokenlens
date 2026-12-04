@@ -3,16 +3,21 @@ import SwiftUI
 extension View {
     /// iOS 26 Liquid Glass when the app is built with the iOS 26 SDK and runs on iOS 26 or later;
     /// frosted glass on older systems.
+    /// The whole shape is tappable: Liquid Glass alone doesn't count for taps, so without this only
+    /// the icon in the middle of a button worked and the rest went to the camera picture underneath.
     @ViewBuilder
     func glassBackground<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = false) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             self.glassEffect(makeLiquidGlass(tint: tint, interactive: interactive), in: shape)
+                .contentShape(shape)
         } else {
             self.background(FrostedGlass(shape: shape, tint: tint))
+                .contentShape(shape)
         }
         #else
         self.background(FrostedGlass(shape: shape, tint: tint))
+            .contentShape(shape)
         #endif
     }
 }
