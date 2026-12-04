@@ -1,5 +1,6 @@
 import AVKit
 import Photos
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -16,13 +17,18 @@ struct PhotoViewer: View {
     @State private var follow = true
     @State private var openedAt = Date()
     @State private var preparingShare = false
-    @State private var infoFor: AssetRef?
+    @State private var showInfo = false
+    @State private var livePlay = 0
+    @State private var locationFor: AssetRef?
     @State private var dateFor: AssetRef?
     @State private var editFor: AssetRef?
     @State private var newAlbumPrompt = false
     @State private var newAlbumTitle = ""
     @State private var toast: String?
     @State private var toastID = 0
+
+    /// How much of the screen the ⓘ panel takes (the photo moves up into the rest).
+    static let infoFraction: CGFloat = 0.52
 
     /// iOS 18+ dismisses with its own swipe-down zoom; older systems use ours.
     private var customDismissDrag: Bool {
@@ -31,28 +37,39 @@ struct PhotoViewer: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black
-                .opacity(1 - min(0.7, Double(dragOffset / 500)))
-                .ignoresSafeArea()
-            content
-                .scaleEffect(1 - min(0.2, dragOffset / 2000))
-                .offset(y: dragOffset)
-            if chrome && dragOffset == 0 {
-                controls
-                    .transition(.opacity)
+        GeometryReader { geo in
+            let fullHeight = geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
+            let panelHeight = (fullHeight * Self.infoFraction).rounded()
+            ZStack(alignment: .bottom) {
+                Color.black
+                    .opacity(1 - min(0.7, Double(dragOffset / 500)))
+                    .ignoresSafeArea()
+                content(topInset: geo.safeAreaInsets.top)
+                    .scaleEffect(1 - min(0.2, dragOffset / 2000))
+                    .offset(y: dragOffset)
+                if showInfo, let asset = currentAsset {
+                    InfoPanel(asset: asset,
+                              adjustDate: { dateFor = AssetRef(asset: asset) },
+                              adjustLocation: { locationFor = AssetRef(asset: asset) })
+                        .frame(height: max(200, panelHeight - geo.safeAreaInsets.bottom))
+                        .transition(.move(edge: .bottom))
+                }
+                if (chrome || showInfo) && dragOffset == 0 {
+                    controls
+                        .transition(.opacity)
+                }
             }
         }
+        .interactiveDismissDisabled(showInfo)
         .statusBarHidden(true)
         .preferredColorScheme(.dark)
         .sheet(item: $share) { item in
             ShareSheet(items: item.items)
                 .presentationDetents([.medium, .large])
         }
-        .sheet(item: $infoFor) { ref in
-            PhotoInfoView(asset: ref.asset)
+        .sheet(item: $locationFor) { ref in
+            LocationPickerView(asset: ref.asset)
                 .environment(library)
-                .presentationDetents([.medium, .large])
                 .preferredColorScheme(.dark)
         }
         .sheet(item: $dateFor) { ref in
@@ -97,7 +114,7 @@ struct PhotoViewer: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(topInset: CGFloat) -> some View {
         if !library.canRead {
             AccessNeededView()
         } else if library.assets.isEmpty {
@@ -112,8 +129,12 @@ struct PhotoViewer: View {
                             asset: asset,
                             isCurrent: asset.localIdentifier == current,
                             zoomed: $zoomed,
-                            onTap: { withAnimation(.easeOut(duration: 0.2)) { chrome.toggle() } },
-                            onDrag: customDismissDrag ? { y, ended in handleDrag(y, ended: ended) } : nil
+                            infoOpen: showInfo,
+                            topInset: topInset,
+                            livePlay: livePlay,
+                            onTap: pageTapped,
+                            onDrag: customDismissDrag && !showInfo ? { y, ended in handleDrag(y, ended: ended) } : nil,
+                            onSwipe: { up in pageSwiped(up: up) }
                         )
                         .containerRelativeFrame([.horizontal, .vertical])
                     }
@@ -124,8 +145,33 @@ struct PhotoViewer: View {
             .scrollPosition(id: $current)
             .defaultScrollAnchor(.trailing)
             .scrollIndicators(.hidden)
-            .scrollDisabled(zoomed || dragOffset > 0)
+            .scrollDisabled(zoomed || dragOffset > 0 || showInfo)
             .ignoresSafeArea()
+        }
+    }
+
+    /// Tap: hides the buttons (or closes the ⓘ panel when it's open).
+    private func pageTapped() {
+        if showInfo {
+            setInfo(false)
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) { chrome.toggle() }
+        }
+    }
+
+    /// Swipe up shows the ⓘ panel, swipe down closes it (like Photos).
+    private func pageSwiped(up: Bool) {
+        if up, !showInfo, currentAsset != nil, !zoomed {
+            setInfo(true)
+        } else if !up, showInfo {
+            setInfo(false)
+        }
+    }
+
+    private func setInfo(_ open: Bool) {
+        withAnimation(.snappy(duration: 0.36)) {
+            showInfo = open
+            if open { chrome = true }
         }
     }
 
@@ -145,7 +191,12 @@ struct PhotoViewer: View {
 
     private var controls: some View {
         VStack(spacing: 0) {
-            topBar
+            if !showInfo {
+                topBar
+                if let asset = currentAsset, asset.mediaSubtypes.contains(.photoLive) {
+                    liveBadge
+                }
+            }
             if let toast {
                 Text(toast)
                     .font(.system(size: 14, weight: .semibold))
@@ -157,7 +208,7 @@ struct PhotoViewer: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
             Spacer(minLength: 0)
-            if library.canRead, !library.assets.isEmpty {
+            if !showInfo, library.canRead, !library.assets.isEmpty {
                 Filmstrip(current: $current)
                     .padding(.bottom, 16)
             }
@@ -203,6 +254,28 @@ struct PhotoViewer: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
+    }
+
+    /// LIVE: tap to play the Live Photo (or touch and hold the photo).
+    private var liveBadge: some View {
+        HStack {
+            Button { livePlay += 1 } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "livephoto")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("LIVE")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .glassBackground(Capsule(), interactive: true)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
     }
 
     private func moreMenu(_ asset: PHAsset) -> some View {
@@ -256,7 +329,7 @@ struct PhotoViewer: View {
             Spacer(minLength: 8)
             HStack(spacing: 0) {
                 barButton(library.isFavorite(asset) ? "heart.fill" : "heart") { library.toggleFavorite(asset) }
-                barButton("info.circle") { infoFor = AssetRef(asset: asset) }
+                barButton(showInfo ? "info.circle.fill" : "info.circle") { setInfo(!showInfo) }
                 barButton("slider.horizontal.3", enabled: asset.mediaType == .image) { editFor = AssetRef(asset: asset) }
             }
             .padding(.horizontal, 4)
@@ -451,20 +524,81 @@ struct AssetPage: View {
     let asset: PHAsset
     let isCurrent: Bool
     @Binding var zoomed: Bool
+    let infoOpen: Bool
+    let topInset: CGFloat
+    /// Goes up when the LIVE badge is tapped.
+    let livePlay: Int
     let onTap: () -> Void
     let onDrag: ((CGFloat, Bool) -> Void)?
+    let onSwipe: (Bool) -> Void
     @State var image: UIImage?
     @State var request: PHImageRequestID?
     @State var player: AVPlayer?
     @State var loadingVideo = false
+    @State var live: PHLivePhoto?
+    @State var liveRequest: PHImageRequestID?
+    @State var liveCommand = LiveCommand()
+    @State var livePlaying = false
+    @State var hinted = false
+
+    private var isLive: Bool { asset.mediaSubtypes.contains(.photoLive) }
 
     var body: some View {
+        GeometryReader { geo in
+            let move = infoTransform(in: geo.size)
+            page
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(move.scale)
+                .offset(y: move.offset)
+        }
+        .onAppear(perform: load)
+        .onDisappear {
+            if let request { library.cancel(request) }
+            request = nil
+            image = nil
+            player?.pause()
+            player = nil
+            if let liveRequest { library.cancel(liveRequest) }
+            liveRequest = nil
+            live = nil
+            livePlaying = false
+        }
+        .onChange(of: isCurrent) { _, value in
+            if value {
+                loadLive()
+            } else {
+                player?.pause()
+                stopLive()
+            }
+        }
+        .onChange(of: livePlay) { _, _ in
+            if isCurrent { playLive(.full) }
+        }
+        .onChange(of: asset.modificationDate) { _, _ in
+            // Edited (or finished processing): show the new version.
+            if let request { library.cancel(request) }
+            request = nil
+            loadImage(force: true)
+        }
+    }
+
+    @ViewBuilder
+    private var page: some View {
         ZStack {
             if let player {
                 VideoPlayer(player: player)
             } else {
-                ZoomableImage(image: image, zoomed: $zoomed, active: isCurrent, zoomEnabled: asset.mediaType == .image,
-                              onTap: onTap, onDrag: onDrag)
+                ZoomableImage(image: image, zoomed: $zoomed, active: isCurrent,
+                              zoomEnabled: asset.mediaType == .image && !infoOpen,
+                              onTap: onTap, onDrag: onDrag, onSwipe: onSwipe,
+                              onLongPress: isLive ? { pressing in hold(pressing) } : nil)
+                if let live {
+                    LivePhotoPlayer(livePhoto: live, command: liveCommand) {
+                        withAnimation(.easeOut(duration: 0.2)) { livePlaying = false }
+                    }
+                    .opacity(livePlaying ? 1 : 0)
+                    .allowsHitTesting(false)
+                }
                 if asset.mediaType == .video {
                     Button { play() } label: {
                         Group {
@@ -483,27 +617,69 @@ struct AssetPage: View {
                 }
             }
         }
-        .onAppear(perform: load)
-        .onDisappear {
-            if let request { library.cancel(request) }
-            request = nil
-            image = nil
-            player?.pause()
-            player = nil
-        }
-        .onChange(of: isCurrent) { _, value in
-            if !value { player?.pause() }
-        }
-        .onChange(of: asset.modificationDate) { _, _ in
-            // Edited (or finished processing): show the new version.
-            if let request { library.cancel(request) }
-            request = nil
-            loadImage(force: true)
-        }
+    }
+
+    /// With the ⓘ panel open, the picture shrinks into the space above it (like Photos).
+    private func infoTransform(in size: CGSize) -> (scale: CGFloat, offset: CGFloat) {
+        guard infoOpen, size.width > 0, size.height > 0 else { return (1, 0) }
+        let pixelWidth = CGFloat(max(asset.pixelWidth, 1)), pixelHeight = CGFloat(max(asset.pixelHeight, 1))
+        let fit = min(size.width / pixelWidth, size.height / pixelHeight)
+        let shown = CGSize(width: pixelWidth * fit, height: pixelHeight * fit)
+        let top = topInset + 8
+        let bottom = size.height * (1 - PhotoViewer.infoFraction) - 8
+        let region = max(80, bottom - top)
+        let scale = min(1, region / shown.height, size.width / shown.width)
+        return (scale, (top + bottom) / 2 - size.height / 2)
     }
 
     private func load() {
         loadImage(force: false)
+        loadLive()
+    }
+
+    // MARK: Live Photo
+
+    private func loadLive() {
+        guard isLive, isCurrent, live == nil, liveRequest == nil else { return }
+        liveRequest = library.requestLivePhoto(for: asset) { photo in
+            guard let photo else { return }
+            live = photo
+            // Like Photos: a Live Photo you swipe to moves for a moment.
+            if !hinted, isCurrent, !zoomed {
+                hinted = true
+                playLive(.hint)
+            }
+        }
+    }
+
+    private func hold(_ pressing: Bool) {
+        if pressing { playLive(.full) } else { stopLive() }
+    }
+
+    private func playLive(_ style: PHLivePhotoViewPlaybackStyle) {
+        guard live != nil else {
+            loadLive()
+            return
+        }
+        guard !zoomed else { return }
+        if style == .full {
+            // Its sound plays from the speaker (the camera, which holds the audio, pauses until you close).
+            camera.stop()
+            try? AVAudioSession.sharedInstance().setCategory(.ambient)
+        }
+        livePlaying = true
+        liveCommand = LiveCommand(id: liveCommand.id + 1, style: style, stop: false)
+    }
+
+    private func stopLive() {
+        guard livePlaying else { return }
+        let command = LiveCommand(id: liveCommand.id + 1, style: .full, stop: true)
+        liveCommand = command
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            if liveCommand.id == command.id, livePlaying {
+                withAnimation(.easeOut(duration: 0.2)) { livePlaying = false }
+            }
+        }
     }
 
     private func loadImage(force: Bool) {
@@ -536,6 +712,10 @@ struct ZoomableImage: UIViewRepresentable {
     let zoomEnabled: Bool
     let onTap: () -> Void
     let onDrag: ((CGFloat, Bool) -> Void)?
+    /// Vertical swipe: true = up.
+    var onSwipe: ((Bool) -> Void)? = nil
+    /// Touch and hold (Live Photos): true when it starts, false when you let go.
+    var onLongPress: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -552,9 +732,21 @@ struct ZoomableImage: UIViewRepresentable {
         tap.require(toFail: doubleTap)
         let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.panned(_:)))
         pan.delegate = coordinator
+        let swipeUp = UISwipeGestureRecognizer(target: coordinator, action: #selector(Coordinator.swiped(_:)))
+        swipeUp.direction = .up
+        swipeUp.delegate = coordinator
+        let swipeDown = UISwipeGestureRecognizer(target: coordinator, action: #selector(Coordinator.swiped(_:)))
+        swipeDown.direction = .down
+        swipeDown.delegate = coordinator
+        let hold = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = 0.25
+        hold.delegate = coordinator
         view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(tap)
         view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(swipeUp)
+        view.addGestureRecognizer(swipeDown)
+        view.addGestureRecognizer(hold)
         return view
     }
 
@@ -562,8 +754,8 @@ struct ZoomableImage: UIViewRepresentable {
         context.coordinator.parent = self
         if view.imageView.image !== image { view.imageView.image = image }
         view.maximumZoomScale = zoomEnabled ? 6 : 1
-        // A page you swiped away from goes back to normal size.
-        if !active, view.zoomScale > 1.01 { view.setZoomScale(1, animated: false) }
+        // A page you swiped away from (or opened ⓘ on) goes back to normal size.
+        if !active || !zoomEnabled, view.zoomScale > 1.01 { view.setZoomScale(1, animated: active) }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
@@ -598,6 +790,23 @@ struct ZoomableImage: UIViewRepresentable {
             }
         }
 
+        @objc func swiped(_ gesture: UISwipeGestureRecognizer) {
+            parent?.onSwipe?(gesture.direction == .up)
+        }
+
+        @objc func held(_ gesture: UILongPressGestureRecognizer) {
+            switch gesture.state {
+            case .began: parent?.onLongPress?(true)
+            case .ended, .cancelled, .failed: parent?.onLongPress?(false)
+            default: break
+            }
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            gesture is UISwipeGestureRecognizer || other is UISwipeGestureRecognizer
+        }
+
         @objc func panned(_ gesture: UIPanGestureRecognizer) {
             let y = gesture.translation(in: gesture.view).y
             switch gesture.state {
@@ -609,10 +818,60 @@ struct ZoomableImage: UIViewRepresentable {
 
         /// The swipe-down-to-close pan only starts on a downward swipe of an un-zoomed picture.
         func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            let unzoomed = (view?.zoomScale ?? 1) <= 1.01
+            if gesture is UISwipeGestureRecognizer { return parent?.onSwipe != nil && unzoomed }
+            if gesture is UILongPressGestureRecognizer { return parent?.onLongPress != nil && unzoomed }
             guard let pan = gesture as? UIPanGestureRecognizer, pan.view === view, pan !== view?.panGestureRecognizer else { return true }
             guard parent?.onDrag != nil, let view, view.zoomScale <= 1.01 else { return false }
             let velocity = pan.velocity(in: view)
             return velocity.y > abs(velocity.x) * 1.2
+        }
+    }
+}
+
+/// What the Live Photo view should do next (a new id = a new command).
+struct LiveCommand: Equatable {
+    var id = 0
+    var style: PHLivePhotoViewPlaybackStyle = .full
+    var stop = false
+}
+
+/// Plays a Live Photo over the still picture (touches go to the picture underneath).
+struct LivePhotoPlayer: UIViewRepresentable {
+    let livePhoto: PHLivePhoto
+    let command: LiveCommand
+    let onEnd: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> PHLivePhotoView {
+        let view = PHLivePhotoView()
+        view.contentMode = .scaleAspectFit
+        view.isUserInteractionEnabled = false
+        view.delegate = context.coordinator
+        view.livePhoto = livePhoto
+        return view
+    }
+
+    func updateUIView(_ view: PHLivePhotoView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onEnd = onEnd
+        if view.livePhoto !== livePhoto { view.livePhoto = livePhoto }
+        guard command.id != coordinator.lastCommand else { return }
+        coordinator.lastCommand = command.id
+        if command.stop {
+            view.stopPlayback()
+        } else {
+            view.startPlayback(with: command.style)
+        }
+    }
+
+    final class Coordinator: NSObject, PHLivePhotoViewDelegate {
+        var lastCommand = 0
+        var onEnd: (() -> Void)?
+
+        func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+            onEnd?()
         }
     }
 }

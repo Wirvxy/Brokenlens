@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import ImageIO
 import Observation
 import Photos
@@ -157,6 +158,17 @@ final class PhotoLibrary {
         }
     }
 
+    /// The Live Photo (picture + its short video) for touch-and-hold playback. Calls back on the main thread.
+    func requestLivePhoto(for asset: PHAsset, update: @escaping (PHLivePhoto?) -> Void) -> PHImageRequestID {
+        let options = PHLivePhotoRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        return imageManager.requestLivePhoto(for: asset, targetSize: Self.viewerSize, contentMode: .aspectFit,
+                                             options: options) { live, _ in
+            DispatchQueue.main.async { update(live) }
+        }
+    }
+
     /// Loads the photos on each side of the one on screen ahead of time, so swiping is instant.
     func preheat(around id: String?) {
         guard let id, let index = assets.lastIndex(where: { $0.localIdentifier == id }) else { return }
@@ -305,7 +317,11 @@ final class PhotoLibrary {
     }
 
     func removeLocation(of asset: PHAsset, completion: @escaping (Bool) -> Void) {
-        change({ PHAssetChangeRequest(for: asset).location = nil }, completion)
+        setLocation(nil, for: asset, completion: completion)
+    }
+
+    func setLocation(_ location: CLLocation?, for asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        change({ PHAssetChangeRequest(for: asset).location = location }, completion)
     }
 
     /// Puts the photo (or video) on the clipboard, ready to paste in Messages, Notes…
@@ -376,17 +392,67 @@ final class PhotoLibrary {
     // MARK: Info panel
 
     struct Details {
+        var filename: String?
         var make: String?
         var model: String?
         var lens: String?
         var format: String?
+        var codec: String?
         var fileSize: Int?
         var iso: Int?
         var focal35: Int?
+        var digitalZoom: Double?
         var aperture: Double?
         var shutter: Double?
         var bias: Double?
         var fps: Double?
+    }
+
+    /// "IMG_1691" (the original file's name without its extension).
+    private static func filename(of asset: PHAsset) -> String? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let original = resources.first { $0.type == .photo || $0.type == .video } ?? resources.first
+        guard let name = original?.originalFilename, !name.isEmpty else { return nil }
+        return (name as NSString).deletingPathExtension
+    }
+
+    private static func codecName(_ code: FourCharCode) -> String? {
+        switch code {
+        case kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha: return "HEVC"
+        case kCMVideoCodecType_H264: return "H.264"
+        case kCMVideoCodecType_AppleProRes422, kCMVideoCodecType_AppleProRes422HQ, kCMVideoCodecType_AppleProRes422LT,
+             kCMVideoCodecType_AppleProRes422Proxy, kCMVideoCodecType_AppleProRes4444, kCMVideoCodecType_AppleProRes4444XQ:
+            return "ProRes"
+        default: return nil
+        }
+    }
+
+    /// Camera, lens and exposure from a video's QuickTime metadata.
+    private static func videoDetails(_ urlAsset: AVURLAsset, into details: inout Details) async {
+        if let track = try? await urlAsset.loadTracks(withMediaType: .video).first {
+            if let rate = try? await track.load(.nominalFrameRate) { details.fps = Double(rate) }
+            if let format = try? await track.load(.formatDescriptions).first {
+                details.codec = codecName(CMFormatDescriptionGetMediaSubType(format))
+            }
+        }
+        guard let items = try? await urlAsset.load(.metadata) else { return }
+        for item in items {
+            let key = (item.identifier?.rawValue ?? "").lowercased()
+            func text() async -> String? { try? await item.load(.stringValue) }
+            func number() async -> Double? {
+                if let value = try? await item.load(.numberValue) { return value.doubleValue }
+                return (await text()).flatMap(Double.init)
+            }
+            if key.hasSuffix("quicktime.make") || key.hasSuffix("/make") || key == AVMetadataIdentifier.commonIdentifierMake.rawValue.lowercased() {
+                if details.make == nil { details.make = await text() }
+            } else if key.hasSuffix("quicktime.model") || key.hasSuffix("/model") || key == AVMetadataIdentifier.commonIdentifierModel.rawValue.lowercased() {
+                if details.model == nil { details.model = await text() }
+            } else if key.contains("camera.lens_model") {
+                details.lens = await text()
+            } else if key.contains("camera.focal_length.35mm_equivalent") {
+                details.focal35 = (await number()).map { Int($0.rounded()) }
+            }
+        }
     }
 
     /// Camera, lens and exposure settings from the file (EXIF), or frame rate for a video.
@@ -397,6 +463,7 @@ final class PhotoLibrary {
             options.version = .original
             imageManager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
                 var details = Details()
+                details.filename = Self.filename(of: asset)
                 guard let urlAsset = avAsset as? AVURLAsset else {
                     return DispatchQueue.main.async { completion(details) }
                 }
@@ -405,10 +472,7 @@ final class PhotoLibrary {
                 let found = details
                 Task {
                     var result = found
-                    if let track = try? await urlAsset.loadTracks(withMediaType: .video).first,
-                       let rate = try? await track.load(.nominalFrameRate) {
-                        result.fps = Double(rate)
-                    }
+                    await Self.videoDetails(urlAsset, into: &result)
                     let final = result
                     await MainActor.run { completion(final) }
                 }
@@ -420,6 +484,7 @@ final class PhotoLibrary {
             options.deliveryMode = .highQualityFormat
             imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, uti, _, _ in
                 var details = Details()
+                details.filename = Self.filename(of: asset)
                 if let data {
                     details.fileSize = data.count
                     details.format = uti.flatMap { UTType($0)?.preferredFilenameExtension?.uppercased() }
@@ -432,6 +497,7 @@ final class PhotoLibrary {
                         details.lens = exif[kCGImagePropertyExifLensModel] as? String
                         details.iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.intValue
                         details.focal35 = (exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.intValue
+                        details.digitalZoom = (exif[kCGImagePropertyExifDigitalZoomRatio] as? NSNumber)?.doubleValue
                         details.aperture = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
                         details.shutter = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
                         details.bias = (exif[kCGImagePropertyExifExposureBiasValue] as? NSNumber)?.doubleValue

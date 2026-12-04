@@ -23,7 +23,8 @@ struct CameraView: View {
             ZStack(alignment: .topLeading) {
                 Color.black
 
-                Viewfinder(grid: store.grid, volumeShutter: !showViewer && !showSettings,
+                Viewfinder(grid: store.grid, level: store.showLevel && !showViewer && !showSettings,
+                           volumeShutter: !showViewer && !showSettings,
                            openSettings: { showSettings = true })
                     .frame(width: preview.width, height: preview.height)
                     .position(x: preview.midX, y: preview.midY)
@@ -32,6 +33,12 @@ struct CameraView: View {
                     PermissionView()
                         .frame(width: m.width)
                         .position(x: m.width / 2, y: m.height / 2)
+                }
+
+                if panel == nil, let code = camera.detectedCode, !camera.isRecording {
+                    CodeButton(code: code) { camera.openDetectedCode() }
+                        .position(x: m.width / 2, y: m.zoomY - 56)
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
 
                 if panel == nil {
@@ -78,6 +85,7 @@ struct CameraView: View {
             }
             .frame(width: m.width, height: m.height)
             .animation(.snappy(duration: 0.3), value: viewfinderRatio)
+            .animation(.snappy(duration: 0.25), value: camera.detectedCode)
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -98,6 +106,8 @@ struct CameraView: View {
         .onChange(of: store.photoFormat) { camera.settingsChanged() }
         .onChange(of: store.lensCorrection) { camera.settingsChanged() }
         .onChange(of: store.fasterShooting) { camera.settingsChanged() }
+        .onChange(of: store.scanCodes) { camera.settingsChanged() }
+        .onChange(of: store.saveLocation) { camera.locationSettingChanged() }
         .onChange(of: library.newestID) { camera.clearThumbnail() }
         .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
         .sheet(isPresented: $showSettings) {
@@ -187,6 +197,7 @@ struct PressStyle: ButtonStyle {
 struct Viewfinder: View {
     @Environment(CameraManager.self) var camera
     let grid: Bool
+    let level: Bool
     let volumeShutter: Bool
     let openSettings: () -> Void
     @State var focusPoint: CGPoint?
@@ -223,6 +234,7 @@ struct Viewfinder: View {
                     )
                 }
                 if grid { GridOverlay() }
+                if level, !camera.labActive { LevelOverlay() }
                 if let point = focusPoint {
                     FocusIndicator(bias: camera.tapBias, dragging: dragging,
                                    sunOnLeft: point.x > geo.size.width - 70)

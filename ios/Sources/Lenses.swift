@@ -248,6 +248,12 @@ final class LensStore: ObservableObject {
     @Published var fasterShooting: Bool { didSet { save(fasterShooting, "fasterShooting") } }
     /// Straightens the Ultra Wide's curved edges.
     @Published var lensCorrection: Bool { didSet { save(lensCorrection, "lensCorrection") } }
+    /// Adds where you were to photos and videos, like Apple's Camera.
+    @Published var saveLocation: Bool { didSet { save(saveLocation, "saveLocation") } }
+    /// The level line that turns yellow when the phone is straight.
+    @Published var showLevel: Bool { didSet { save(showLevel, "showLevel") } }
+    /// Shows an "Open" button when the camera sees a QR code.
+    @Published var scanCodes: Bool { didSet { save(scanCodes, "scanCodes") } }
     /// Self-timer in seconds (0 = off). Not remembered between launches, like Apple's Camera.
     @Published var photoTimer = 0
 
@@ -271,9 +277,11 @@ final class LensStore: ObservableObject {
         livePhoto = defaults.bool(forKey: "livePhoto")
         fasterShooting = defaults.object(forKey: "fasterShooting") as? Bool ?? true
         lensCorrection = defaults.object(forKey: "lensCorrection") as? Bool ?? true
+        saveLocation = defaults.object(forKey: "saveLocation") as? Bool ?? true
+        showLevel = defaults.object(forKey: "showLevel") as? Bool ?? true
+        scanCodes = defaults.object(forKey: "scanCodes") as? Bool ?? true
     }
 
-    /// HD 30 → HD 60 → 4K 24 → 4K 30 → 4K 60 → HD 24 → …
     /// HD ↔ 4K (one tap), separate from the frame rate.
     func toggleVideoResolution() {
         videoResolution = videoResolution == .hd ? .uhd : .hd

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import ImageIO
 import Observation
 import Photos
@@ -23,6 +24,8 @@ struct CapturePlan: Equatable {
     let live: Bool
     let lensCorrection: Bool
     let fastShooting: Bool
+    /// Photo mode: look for QR codes in the picture.
+    let scanCodes: Bool
 
     /// True when only zoom / torch / HEIF↔JPEG differ, which can change without rebuilding the session.
     func sameSetup(as other: CapturePlan) -> Bool {
@@ -33,6 +36,7 @@ struct CapturePlan: Equatable {
             return video == other.video && enhancedStabilization == other.enhancedStabilization
         }
         return live == other.live && (format == .raw) == (other.format == .raw) && fastShooting == other.fastShooting
+            && scanCodes == other.scanCodes
     }
 }
 
@@ -76,6 +80,8 @@ final class CameraManager {
     private(set) var noWorkingCamera = false
     private(set) var labActive = false
     private(set) var infoLine = ""
+    /// The QR code in the picture right now (cleared a moment after it leaves the frame).
+    private(set) var detectedCode: DetectedCode?
     var statusLine = ""
 
     let session = AVCaptureSession()
@@ -94,6 +100,11 @@ final class CameraManager {
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
+    private let metadataOutput = AVCaptureMetadataOutput()
+    private let codeScanner = CodeScanner()
+    private let metadataQueue = DispatchQueue(label: "brokenlens.codes")
+    /// Where you are, for tagging photos (only while the camera is open and the setting is on).
+    private let locator = LocationTagger()
     private let monitor = FrameMonitor()
     private let generationLock = NSLock()
     @ObservationIgnored private var devices: [LensKind: AVCaptureDevice] = [:]
@@ -123,6 +134,7 @@ final class CameraManager {
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    @ObservationIgnored private var codeClear: DispatchWorkItem?
 
     private struct Configured {
         let aspect: CGFloat
@@ -151,6 +163,10 @@ final class CameraManager {
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(monitor, queue: frameQueue)
+        metadataOutput.setMetadataObjectsDelegate(codeScanner, queue: metadataQueue)
+        codeScanner.onCode = { [weak self] text in
+            DispatchQueue.main.async { self?.sawCode(text) }
+        }
 
         // Looking cameras up can be slow on a phone with a damaged lens,
         // so do it once, off the main thread, and reuse the results.
@@ -269,7 +285,8 @@ final class CameraManager {
             format: format,
             live: live,
             lensCorrection: store.lensCorrection,
-            fastShooting: store.fasterShooting
+            fastShooting: store.fasterShooting,
+            scanCodes: photo && store.scanCodes
         )
     }
 
@@ -305,6 +322,7 @@ final class CameraManager {
         switch status {
         case .authorized:
             applyCurrentPlan()
+            if store.saveLocation { locator.start() }
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { _ in
                 DispatchQueue.main.async { self.start() }
@@ -317,6 +335,8 @@ final class CameraManager {
     func stop() {
         cancelCountdown()
         if isRecording { stopMovie() }
+        locator.stop()
+        detectedCode = nil
         sessionQueue.async {
             if self.session.isRunning { self.session.stopRunning() }
         }
@@ -340,6 +360,11 @@ final class CameraManager {
     }
 
     /// Settings that need a new sensor mode (video format, Live, RAW…) changed.
+    /// Save Location was switched on or off.
+    func locationSettingChanged() {
+        if store.saveLocation { locator.start() } else { locator.stop(forget: true) }
+    }
+
     func settingsChanged() {
         guard !labActive, !isRecording else { return }
         applyCurrentPlan()
@@ -834,6 +859,12 @@ final class CameraManager {
         setOutput(photoOutput, attached: true)
         setOutput(movieOutput, attached: plan.mode.isVideo)
         setOutput(videoOutput, attached: plan.monitor)
+        // QR codes: off after a camera error (one less thing for the camera to run).
+        let scan = plan.mode == .photo && plan.scanCodes && !plan.monitor && photoSafeLevel < 1
+        setOutput(metadataOutput, attached: scan)
+        if scan, metadataOutput.availableMetadataObjectTypes.contains(.qr), metadataOutput.metadataObjectTypes != [.qr] {
+            metadataOutput.metadataObjectTypes = [.qr]
+        }
 
         var applied: VideoSpec?
         do {
@@ -1407,8 +1438,11 @@ final class CameraManager {
                 failed?()
                 return
             }
+            let location = self.locator.latest
             PHPhotoLibrary.shared().performChanges({
-                change(PHAssetCreationRequest.forAsset())
+                let request = PHAssetCreationRequest.forAsset()
+                change(request)
+                if let location { request.location = location }
             }) { ok, _ in
                 if !ok {
                     DispatchQueue.main.async { self.showToast("Couldn't save to Photos") }
@@ -1531,6 +1565,34 @@ final class CameraManager {
     private func flashBlink() {
         blink = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.blink = false }
+    }
+
+    // MARK: - QR codes
+
+    private func sawCode(_ text: String) {
+        guard mode == .photo, !isRecording else { return }
+        if detectedCode?.text != text { detectedCode = DetectedCode(text) }
+        codeClear?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.detectedCode = nil }
+        codeClear = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    /// Opens the link in the QR code, or copies its text.
+    func openDetectedCode() {
+        guard let code = detectedCode else { return }
+        if let url = code.url {
+            UIApplication.shared.open(url) { opened in
+                if !opened {
+                    UIPasteboard.general.string = code.text
+                    self.showToast("Copied")
+                }
+            }
+        } else {
+            UIPasteboard.general.string = code.text
+            showToast("Copied")
+        }
+        detectedCode = nil
     }
 
     func showToast(_ text: String) {

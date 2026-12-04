@@ -49,9 +49,21 @@ struct SettingsView: View {
                     Text("HDR records 10-bit HDR (HLG) video. Enhanced Stabilization is steadier but crops in. If a lens can't do what you picked, the closest setting is used and the camera tells you.")
                 }
 
-                Section("Composition") {
+                Section {
                     Toggle("Grid", isOn: $store.grid)
+                    Toggle("Level", isOn: $store.showLevel)
                     Toggle("Mirror Front Camera", isOn: $store.mirrorFront)
+                    Toggle("Scan QR Codes", isOn: $store.scanCodes)
+                } header: {
+                    Text("Composition")
+                } footer: {
+                    Text("The level turns yellow when the phone is straight. Point at a QR code to get a button that opens it.")
+                }
+
+                Section {
+                    Toggle("Save Location", isOn: $store.saveLocation)
+                } footer: {
+                    Text("Adds where a photo or video was taken, so Photos can show it on the map. iOS asks once for permission.")
                 }
 
                 Section {

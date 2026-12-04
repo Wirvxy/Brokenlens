@@ -31,6 +31,7 @@ targets:
         NSMicrophoneUsageDescription: BrokenLens records sound with your videos.
         NSPhotoLibraryAddUsageDescription: BrokenLens saves your photos and videos to your library.
         NSPhotoLibraryUsageDescription: BrokenLens shows your photos and videos so you can look at them without leaving the camera.
+        NSLocationWhenInUseUsageDescription: BrokenLens adds where you took a photo or video, so Photos can show it on the map.
         PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
     settings:
       base:

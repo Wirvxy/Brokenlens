@@ -18,9 +18,14 @@ Liquid Glass controls (frosted glass on iOS 17-18).
 - Video: HD or 4K and 24 / 30 / 60 fps as two separate one-tap buttons, HDR (HLG),
   standard or enhanced stabilization, sound,
   still photos while filming
+- Location on photos and videos, like Apple's Camera (Settings → Save Location)
+- Level: a line in the middle of the picture that turns yellow when the phone is straight
+- QR codes: point at one and a yellow button opens the link (or copies the text / Wi-Fi password)
 - Built-in viewer laid out like iOS 26's: tap the thumbnail to see your photos and videos without
   leaving the app. Filmstrip, swipe, pinch/double-tap zoom, play, share, favorite, delete,
-  info (camera, lens, ISO, shutter, map), edit (exposure, highlights, shadows, contrast,
+  Live Photos (LIVE badge, touch and hold to play),
+  ⓘ panel like Photos (swipe up: date with Adjust, file name, device and format, lens, size,
+  ISO · mm · ev · ƒ · shutter, map, add or change the location), edit (exposure, highlights, shadows, contrast,
   brightness, saturation, warmth, tint, sharpness, vignette, auto; saved as a Photos edit you can
   revert) and a ⋯ menu (copy, duplicate, hide, add to album, adjust date & time).
   The camera stays live behind it, and the photos on each side are loaded in advance
