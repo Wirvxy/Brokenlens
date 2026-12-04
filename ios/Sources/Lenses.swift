@@ -274,12 +274,16 @@ final class LensStore: ObservableObject {
     }
 
     /// HD 30 → HD 60 → 4K 24 → 4K 30 → 4K 60 → HD 24 → …
-    func cycleVideoFormat() {
-        let options: [(VideoResolution, Int)] = [(.hd, 30), (.hd, 60), (.uhd, 24), (.uhd, 30), (.uhd, 60), (.hd, 24)]
-        let index = options.firstIndex { $0.0 == videoResolution && $0.1 == videoFPS } ?? -1
-        let next = options[(index + 1) % options.count]
-        videoResolution = next.0
-        videoFPS = next.1
+    /// HD ↔ 4K (one tap), separate from the frame rate.
+    func toggleVideoResolution() {
+        videoResolution = videoResolution == .hd ? .uhd : .hd
+    }
+
+    /// 24 → 30 → 60 fps (one tap), separate from the resolution.
+    func cycleVideoFPS() {
+        let rates = [24, 30, 60]
+        let index = rates.firstIndex(of: videoFPS) ?? 0
+        videoFPS = rates[(index + 1) % rates.count]
     }
 
     private func save(_ value: Any, _ key: String) {

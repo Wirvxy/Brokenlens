@@ -1,4 +1,5 @@
 import AVFoundation
+import ImageIO
 import Observation
 import Photos
 import UIKit
@@ -12,6 +13,13 @@ final class PhotoLibrary {
     private(set) var assets: [PHAsset] = []
     private(set) var newestID: String?
     private(set) var latestThumbnail: UIImage?
+    /// Your own albums, for "Add To" in the viewer's ⋯ menu.
+    private(set) var albums: [Album] = []
+
+    struct Album: Identifiable, Hashable {
+        let id: String
+        let title: String
+    }
 
     @ObservationIgnored let imageManager = PHCachingImageManager()
     @ObservationIgnored private var observer: ChangeObserver?
@@ -167,6 +175,31 @@ final class PhotoLibrary {
         imageManager.cancelImageRequest(request)
     }
 
+    /// A small square picture for the filmstrip.
+    func requestThumbnail(for asset: PHAsset, update: @escaping (UIImage?) -> Void) -> PHImageRequestID {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        return imageManager.requestImage(for: asset, targetSize: CGSize(width: 96, height: 96),
+                                         contentMode: .aspectFill, options: options) { image, _ in
+            DispatchQueue.main.async { update(image) }
+        }
+    }
+
+    /// One sharp, screen-sized picture for the editor.
+    func requestEditImage(for asset: PHAsset, completion: @escaping (UIImage?) -> Void) {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .exact
+        options.version = .current
+        options.isNetworkAccessAllowed = true
+        imageManager.requestImage(for: asset, targetSize: CGSize(width: 2048, height: 2048),
+                                  contentMode: .aspectFit, options: options) { image, _ in
+            DispatchQueue.main.async { completion(image) }
+        }
+    }
+
     func requestPlayerItem(for asset: PHAsset, completion: @escaping (AVPlayerItem?) -> Void) {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -213,6 +246,190 @@ final class PhotoLibrary {
                 } catch {
                     finish(nil)
                 }
+            }
+        }
+    }
+
+    // MARK: The ⋯ menu
+
+    func loadAlbums() {
+        guard canRead else { return }
+        queue.async {
+            let result = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+            var list: [Album] = []
+            result.enumerateObjects { collection, _, _ in
+                if collection.canPerform(.addContent) {
+                    list.append(Album(id: collection.localIdentifier, title: collection.localizedTitle ?? "Album"))
+                }
+            }
+            list.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            DispatchQueue.main.async { self.albums = list }
+        }
+    }
+
+    func add(_ asset: PHAsset, to album: Album, completion: @escaping (Bool) -> Void) {
+        guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album.id], options: nil).firstObject else {
+            return completion(false)
+        }
+        change({
+            let request = PHAssetCollectionChangeRequest(for: collection)
+            request?.addAssets([asset] as NSArray)
+        }, completion)
+    }
+
+    func addToNewAlbum(_ asset: PHAsset, title: String, completion: @escaping (Bool) -> Void) {
+        change({
+            let request = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+            request.addAssets([asset] as NSArray)
+        }) { ok in
+            if ok { self.loadAlbums() }
+            completion(ok)
+        }
+    }
+
+    /// Moves it to Photos' Hidden album.
+    func hide(_ asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        change({ PHAssetChangeRequest(for: asset).isHidden = true }, completion)
+    }
+
+    func setDate(_ date: Date, for asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        change({ PHAssetChangeRequest(for: asset).creationDate = date }, completion)
+    }
+
+    func removeLocation(of asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        change({ PHAssetChangeRequest(for: asset).location = nil }, completion)
+    }
+
+    /// Puts the photo (or video) on the clipboard, ready to paste in Messages, Notes…
+    func copyToClipboard(_ asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        if asset.mediaType == .video {
+            exportFile(for: asset) { url in
+                guard let url, let data = try? Data(contentsOf: url) else { return completion(false) }
+                let type = UTType(filenameExtension: url.pathExtension) ?? .quickTimeMovie
+                UIPasteboard.general.setData(data, forPasteboardType: type.identifier)
+                completion(true)
+            }
+        } else {
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                DispatchQueue.main.async {
+                    guard let data, let image = UIImage(data: data) else { return completion(false) }
+                    UIPasteboard.general.image = image
+                    completion(true)
+                }
+            }
+        }
+    }
+
+    /// A second copy in the library, with the same date and place.
+    func duplicate(_ asset: PHAsset, completion: @escaping (Bool) -> Void) {
+        let date = asset.creationDate
+        let location = asset.location
+        if asset.mediaType == .video {
+            exportFile(for: asset) { url in
+                guard let url else { return completion(false) }
+                let ownCopy = url.path.hasPrefix(FileManager.default.temporaryDirectory.path)
+                self.change({
+                    let request = PHAssetCreationRequest.forAsset()
+                    let options = PHAssetResourceCreationOptions()
+                    options.shouldMoveFile = ownCopy
+                    request.addResource(with: .video, fileURL: url, options: options)
+                    request.creationDate = date
+                    request.location = location
+                }, completion)
+            }
+        } else {
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard let data else { return DispatchQueue.main.async { completion(false) } }
+                self.change({
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: data, options: nil)
+                    request.creationDate = date
+                    request.location = location
+                }, completion)
+            }
+        }
+    }
+
+    /// Runs a library change; iOS may ask you to allow it. Calls back on the main thread.
+    private func change(_ block: @escaping () -> Void, _ completion: @escaping (Bool) -> Void) {
+        PHPhotoLibrary.shared().performChanges(block) { ok, _ in
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
+    // MARK: Info panel
+
+    struct Details {
+        var make: String?
+        var model: String?
+        var lens: String?
+        var format: String?
+        var fileSize: Int?
+        var iso: Int?
+        var focal35: Int?
+        var aperture: Double?
+        var shutter: Double?
+        var bias: Double?
+        var fps: Double?
+    }
+
+    /// Camera, lens and exposure settings from the file (EXIF), or frame rate for a video.
+    func loadDetails(for asset: PHAsset, completion: @escaping (Details) -> Void) {
+        if asset.mediaType == .video {
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.version = .original
+            imageManager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                var details = Details()
+                guard let urlAsset = avAsset as? AVURLAsset else {
+                    return DispatchQueue.main.async { completion(details) }
+                }
+                details.fileSize = (try? urlAsset.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                details.format = urlAsset.url.pathExtension.uppercased()
+                let found = details
+                Task {
+                    var result = found
+                    if let track = try? await urlAsset.loadTracks(withMediaType: .video).first,
+                       let rate = try? await track.load(.nominalFrameRate) {
+                        result.fps = Double(rate)
+                    }
+                    let final = result
+                    await MainActor.run { completion(final) }
+                }
+            }
+        } else {
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.version = .original
+            options.deliveryMode = .highQualityFormat
+            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, uti, _, _ in
+                var details = Details()
+                if let data {
+                    details.fileSize = data.count
+                    details.format = uti.flatMap { UTType($0)?.preferredFilenameExtension?.uppercased() }
+                    if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                       let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+                        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+                        details.make = tiff[kCGImagePropertyTIFFMake] as? String
+                        details.model = tiff[kCGImagePropertyTIFFModel] as? String
+                        details.lens = exif[kCGImagePropertyExifLensModel] as? String
+                        details.iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.intValue
+                        details.focal35 = (exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.intValue
+                        details.aperture = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
+                        details.shutter = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
+                        details.bias = (exif[kCGImagePropertyExifExposureBiasValue] as? NSNumber)?.doubleValue
+                    }
+                }
+                DispatchQueue.main.async { completion(details) }
             }
         }
     }

@@ -16,11 +16,15 @@ Liquid Glass controls (frosted glass on iOS 17-18).
 - Fast shutter: zero shutter lag, responsive capture, prepared captures, "Prioritize Faster Shooting",
   and deferred processing (like Apple's Camera: iOS finishes the full-quality photo in the background)
 - Lens Correction for the Ultra Wide's edges
-- Video: HD or 4K, 24 / 30 / 60 fps, HDR (HLG), standard or enhanced stabilization, sound,
+- Video: HD or 4K and 24 / 30 / 60 fps as two separate one-tap buttons, HDR (HLG),
+  standard or enhanced stabilization, sound,
   still photos while filming
-- Built-in viewer: tap the thumbnail to see your photos and videos without leaving the app
-  (swipe, pinch/double-tap zoom, play, share, favorite, delete). The camera stays live behind it,
-  and the photos on each side are loaded in advance
+- Built-in viewer laid out like iOS 26's: tap the thumbnail to see your photos and videos without
+  leaving the app. Filmstrip, swipe, pinch/double-tap zoom, play, share, favorite, delete,
+  info (camera, lens, ISO, shutter, map), edit (exposure, highlights, shadows, contrast,
+  brightness, saturation, warmth, tint, sharpness, vignette, auto; saved as a Photos edit you can
+  revert) and a ⋯ menu (copy, duplicate, hide, add to album, adjust date & time).
+  The camera stays live behind it, and the photos on each side are loaded in advance
 - Heat guard: when the phone gets hot, 60 fps drops to 30 so the picture stays smooth
 - Tap to focus like Apple's Camera: a yellow square with a sun; slide up or down to make the
   picture brighter or darker (real sensor exposure). Long-press for AE/AF lock,

@@ -526,14 +526,31 @@ struct TopIcons: View {
                             .frame(width: 44, height: 44)
                     }
                 } else {
-                    Button { store.cycleVideoFormat() } label: {
-                        VideoFormatLabel(resolution: store.videoResolution.rawValue, fps: store.videoFPS,
-                                         hdr: store.hdrVideo, big: false)
+                    // Like Apple's Camera: tap "HD/4K" for the resolution and the number for the frame rate.
+                    Button { store.toggleVideoResolution() } label: {
+                        Text(store.videoResolution.rawValue)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(store.hdrVideo ? .yellow : .white)
+                            .contentTransition(.numericText())
                             .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    Circle()
+                        .fill(Color.white.opacity(0.6))
+                        .frame(width: 3, height: 3)
+                    Button { store.cycleVideoFPS() } label: {
+                        Text("\(store.videoFPS)")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .foregroundColor(.white)
+                            .contentTransition(.numericText())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                 }
             }
             .buttonStyle(.plain)
+            .animation(.snappy(duration: 0.2), value: store.videoResolution)
+            .animation(.snappy(duration: 0.2), value: store.videoFPS)
         }
     }
 
@@ -873,8 +890,10 @@ struct ControlPanel: View {
                               enabled: video ? camera.torchSupported : camera.flashSupported) { camera.cycleFlash() })
         if video {
             list.append(exposureItem)
-            list.append(PanelItem(id: "FORMAT", icon: .twoLines(store.videoResolution.rawValue, "\(store.videoFPS)"),
-                                  active: false) { store.cycleVideoFormat() })
+            list.append(PanelItem(id: "QUALITY", icon: .text(store.videoResolution.rawValue),
+                                  active: store.videoResolution == .uhd) { store.toggleVideoResolution() })
+            list.append(PanelItem(id: "FPS", icon: .text("\(store.videoFPS)"),
+                                  active: store.videoFPS == 60) { store.cycleVideoFPS() })
             list.append(PanelItem(id: "HDR", icon: .text("HDR"), active: store.hdrVideo, strike: !store.hdrVideo) {
                 store.hdrVideo.toggle()
                 camera.showToast(store.hdrVideo ? "HDR Video On" : "HDR Video Off")
