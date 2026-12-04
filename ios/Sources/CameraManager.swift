@@ -158,8 +158,9 @@ final class CameraManager {
     @ObservationIgnored private var macroEnteredAt: Date?
     @ObservationIgnored private var macroCooldownUntil = Date.distantPast
     @ObservationIgnored private var macroExits: [Date] = []
-    @ObservationIgnored private var blurSince: Date?
     @ObservationIgnored private var sharpSince: Date?
+    /// The 3× sharpness readings of the last second (nil = too plain to judge).
+    @ObservationIgnored private var sharpSamples: [(time: Date, value: Double?)] = []
     @ObservationIgnored private var tickLens: LensKind?
     @ObservationIgnored private var lensSince = Date()
 
@@ -1806,8 +1807,8 @@ final class CameraManager {
         macroEnteredAt = on ? Date() : nil
         nearSince = nil
         farSince = nil
-        blurSince = nil
         sharpSince = nil
+        sharpSamples.removeAll()
         focusSamples.removeAll()
         UISelectionFeedbackGenerator().selectionChanged()
         applyCurrentPlan()
@@ -1820,8 +1821,8 @@ final class CameraManager {
         macroExits = []
         nearSince = nil
         farSince = nil
-        blurSince = nil
         sharpSince = nil
+        sharpSamples.removeAll()
         focusSamples.removeAll()
         if macroActive {
             macroActive = false
@@ -1844,6 +1845,20 @@ final class CameraManager {
         return min(0.97, max(0.8, 1 - wideMin / (teleMin * 1.6)))
     }
 
+    /// The last second of 3× sharpness readings: about 0.06+ when sharp, about 0.03 badly out of focus.
+    /// `blurry` = blurry the whole second; `clear` = clearly sharp the whole second.
+    private func sharpnessSummary(now: Date) -> (mean: Double?, blurry: Bool, clear: Bool) {
+        let values = sharpSamples.compactMap { $0.value }
+        guard let first = sharpSamples.first, now.timeIntervalSince(first.time) >= 0.7,
+              values.count >= 3, values.count * 2 >= sharpSamples.count else {
+            return (values.isEmpty ? nil : values.reduce(0, +) / Double(values.count), false, false)
+        }
+        let mean = values.reduce(0, +) / Double(values.count)
+        let highest = values.max() ?? 0
+        let lowest = values.min() ?? 0
+        return (mean, mean < 0.04 && highest < 0.055, mean >= 0.05 && lowest >= 0.04)
+    }
+
     /// Four times a second. Apps can't read how far away the subject is, so the 3× picture tells:
     /// it stays blurry although the telephoto has focused (or keeps trying) → too close for it.
     /// On the Ultra Wide, its focus position tells when the subject is far enough again.
@@ -1852,6 +1867,7 @@ final class CameraManager {
         if activeLens != tickLens {
             tickLens = activeLens
             lensSince = now
+            sharpSamples.removeAll()
         }
         let tele = devices[.telephoto]
         let checking = appliedPlan?.focusCheck == true && activeLens == .telephoto && tele != nil
@@ -1859,13 +1875,22 @@ final class CameraManager {
             let point = tele.isFocusPointOfInterestSupported ? tele.focusPointOfInterest : CGPoint(x: 0.5, y: 0.5)
             monitor.setFocusRegion(point: point, zoom: tele.videoZoomFactor)
         }
-        let reading = checking ? monitor.latestSharpness() : nil
+        if checking, let reading = monitor.latestSharpness() {
+            sharpSamples.append((now, reading.value))
+        }
+        sharpSamples.removeAll { now.timeIntervalSince($0.time) > 1.0 }
+        let sharp = sharpnessSummary(now: now)
 
         if store.showInfo, let lens = activeLens, let device = devices[lens] {
             var text = String(format: "focus %.2f", device.lensPosition)
             if device.isAdjustingFocus { text += " ⟳" }
-            if let reading {
-                text += reading.value.map { String(format: " · sharp %.3f", $0) } ?? " · sharp –"
+            if checking {
+                if let mean = sharp.mean {
+                    text += String(format: " · sharp %.3f", mean) + (sharp.blurry ? " blurry" : "")
+                } else {
+                    text += " · sharp –"
+                }
+                if macroOffByUser { text += " · auto off" }
             }
             if macroActive {
                 text += manualMacro ? " · macro" : String(format: " · macro until %.2f", macroExitPosition)
@@ -1882,8 +1907,8 @@ final class CameraManager {
         guard eligible else {
             nearSince = nil
             farSince = nil
-            blurSince = nil
             sharpSince = nil
+            sharpSamples.removeAll()
             focusSamples.removeAll()
             return
         }
@@ -1893,18 +1918,15 @@ final class CameraManager {
                   now.timeIntervalSince(lensSince) >= 0.6,
                   tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus else {
                 nearSince = nil
-                blurSince = nil
                 sharpSince = nil
                 focusSamples.removeAll()
                 return
             }
             if checking {
-                guard let reading else { return } // no fresh frame yet
-                let value = reading.value
                 // You turned macro off, then the 3× got sharp again (moved away): Auto Macro may come back.
-                if macroOffByUser, let value, value >= 0.05 {
+                if macroOffByUser, sharp.clear {
                     if sharpSince == nil { sharpSince = now }
-                    if let since = sharpSince, now.timeIntervalSince(since) >= 2 {
+                    if let since = sharpSince, now.timeIntervalSince(since) >= 1.0 {
                         macroOffByUser = false
                         macroExits = []
                         sharpSince = nil
@@ -1912,15 +1934,10 @@ final class CameraManager {
                 } else {
                     sharpSince = nil
                 }
-                // Blurry while focused somewhere near (or still searching) — not a far-away blur like fog.
-                let blurry = value.map { $0 < 0.03 } ?? false
+                // Blurry for a whole second while focused somewhere near (or still searching):
+                // not a far-away blur like fog.
                 let near = tele.isAdjustingFocus || tele.lensPosition <= 0.7
-                if blurry, near, !macroOffByUser {
-                    if blurSince == nil { blurSince = now }
-                } else {
-                    blurSince = nil
-                }
-                if let since = blurSince, now.timeIntervalSince(since) >= 1.0 {
+                if sharp.blurry, near, !macroOffByUser {
                     manualMacro = false
                     setMacro(true)
                 }

@@ -145,8 +145,8 @@ final class FrameMonitor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// How sharp the picture is around the focus point (Auto Macro).
     /// Compares detail between neighbouring spots (4 px apart) with detail 32 px apart, in the busiest
-    /// quarter of the area. Sharp edges or texture: about 0.05 or more. Badly out of focus (only soft,
-    /// smooth shapes left): about 0.02. nil = too plain to judge (a blank wall, darkness), where noise
+    /// quarter of the area. Sharp edges or texture: about 0.06 or more. Badly out of focus (only soft,
+    /// smooth shapes left): about 0.02-0.03. nil = too plain to judge (a blank wall, darkness), where noise
     /// would look like detail.
     private static func sharpness(_ buffer: CVPixelBuffer, point: CGPoint, zoom: CGFloat) -> Double? {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
