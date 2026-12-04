@@ -159,6 +159,10 @@ final class CameraManager {
     @ObservationIgnored private var macroCooldownUntil = Date.distantPast
     @ObservationIgnored private var macroExits: [Date] = []
     @ObservationIgnored private var sharpSince: Date?
+    /// Auto Macro jumped from 3× to 0.5×: the zoom to go back to once the subject is far enough.
+    @ObservationIgnored private var jumpReturnZoom: CGFloat?
+    @ObservationIgnored private var jumpedAt: Date?
+    @ObservationIgnored private var jumpBacks: [Date] = []
     /// The 3× sharpness readings of the last second (nil = too plain to judge).
     @ObservationIgnored private var sharpSamples: [(time: Date, value: Double?)] = []
     @ObservationIgnored private var tickLens: LensKind?
@@ -448,6 +452,7 @@ final class CameraManager {
 
     func setZoom(_ value: CGFloat, animated: Bool = false) {
         cancelBridge()
+        jumpReturnZoom = nil // you chose a zoom: Auto Macro won't jump back on its own
         let range = zoomRange
         let clamped = min(max(value, range.lowerBound), range.upperBound)
         if clamped < base(.telephoto) - 0.01 { resetMacro() }
@@ -1816,6 +1821,8 @@ final class CameraManager {
 
     /// Zoomed out of the 3× range, flipped or turned off: start fresh.
     private func resetMacro() {
+        jumpReturnZoom = nil
+        jumpedAt = nil
         macroOffByUser = false
         manualMacro = false
         macroExits = []
@@ -1892,12 +1899,44 @@ final class CameraManager {
                 }
                 if macroOffByUser { text += " · auto off" }
             }
-            if macroActive {
-                text += manualMacro ? " · macro" : String(format: " · macro until %.2f", macroExitPosition)
-            }
+            if macroActive { text += " · macro" }
+            if jumpReturnZoom != nil { text += String(format: " · back to 3× at %.2f", macroExitPosition) }
             if text != focusReadout { focusReadout = text }
         } else if !focusReadout.isEmpty {
             focusReadout = ""
+        }
+
+        // Jumped to 0.5× because the 3× couldn't focus: back to 3× once the subject is far enough
+        // (the Ultra Wide's focus moves out past where the 3× can focus again).
+        if let back = jumpReturnZoom {
+            guard store.autoMacro, ready, !isFront, !labActive, !isRecording, !quickTaking else {
+                jumpReturnZoom = nil // you're using 0.5× now
+                farSince = nil
+                return
+            }
+            guard !switching, holdLens == nil, pendingZoom == nil, !pinching, activeLens == .ultraWide,
+                  let wide = devices[.ultraWide], let jumped = jumpedAt, now.timeIntervalSince(jumped) >= 2 else {
+                farSince = nil
+                return
+            }
+            let far = !wide.isAdjustingFocus && wide.lensPosition >= macroExitPosition
+            if far {
+                if farSince == nil { farSince = now }
+            } else {
+                farSince = nil
+            }
+            if let since = farSince, now.timeIntervalSince(since) >= 1.5 {
+                farSince = nil
+                jumpBacks = jumpBacks.filter { now.timeIntervalSince($0) < 30 } + [now]
+                macroCooldownUntil = now.addingTimeInterval(3)
+                setZoom(back, animated: true)
+                // It keeps going back and forth: leave it to you until the 3× is sharp again.
+                if jumpBacks.count >= 3 {
+                    macroOffByUser = true
+                    jumpBacks = []
+                }
+            }
+            return
         }
 
         let eligible = store.autoMacro && ready && !isFront && !labActive && !isRecording && !switching
@@ -1912,7 +1951,9 @@ final class CameraManager {
             focusSamples.removeAll()
             return
         }
-        if !macroActive {
+        // The flower (by hand) keeps 3× framing on the Ultra Wide until you tap it again or zoom out.
+        guard !macroActive else { return }
+        do {
             // Long-press AE/AF Lock (focus locked) is left alone.
             guard activeLens == .telephoto, let tele, now >= macroCooldownUntil,
                   now.timeIntervalSince(lensSince) >= 0.6,
@@ -1938,8 +1979,7 @@ final class CameraManager {
                 // not a far-away blur like fog.
                 let near = tele.isAdjustingFocus || tele.lensPosition <= 0.7
                 if sharp.blurry, near, !macroOffByUser {
-                    manualMacro = false
-                    setMacro(true)
+                    jumpToUltraWide(now: now)
                 }
                 return
             }
@@ -1968,30 +2008,19 @@ final class CameraManager {
             let hunting = span >= 1.5 && busy >= 0.7 && closest <= 0.3
 
             if parked || hunting {
-                manualMacro = false
-                setMacro(true)
-            }
-        } else {
-            // Turned on by hand: stays until you tap the flower or zoom out.
-            guard !manualMacro, activeLens == .ultraWide, let wide = devices[.ultraWide] else {
-                farSince = nil
-                return
-            }
-            if let entered = macroEnteredAt, now.timeIntervalSince(entered) < 1.5 { return } // let it focus first
-            let far = !wide.isAdjustingFocus && wide.lensPosition >= macroExitPosition
-            if far {
-                if farSince == nil { farSince = now }
-            } else {
-                farSince = nil
-            }
-            if let since = farSince, now.timeIntervalSince(since) >= 1.5 {
-                setMacro(false)
-                macroCooldownUntil = now.addingTimeInterval(3)
-                macroExits = macroExits.filter { now.timeIntervalSince($0) < 30 } + [now]
-                // It keeps flipping back and forth: leave it to the flower button.
-                if macroExits.count >= 3 { macroOffByUser = true }
+                jumpToUltraWide(now: now)
             }
         }
+    }
+
+    /// Too close for the 3×: zoom out to 0.5× (the Ultra Wide), like tapping the .5 button.
+    private func jumpToUltraWide(now: Date) {
+        let back = zoom
+        setZoom(base(.ultraWide), animated: true)
+        jumpReturnZoom = back
+        jumpedAt = now
+        farSince = nil
+        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     // MARK: - QR codes
