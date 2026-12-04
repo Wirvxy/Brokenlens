@@ -82,6 +82,16 @@ final class CameraManager {
     private(set) var infoLine = ""
     /// The QR code in the picture right now (cleared a moment after it leaves the frame).
     private(set) var detectedCode: DetectedCode?
+    /// QuickTake: filming from Photo mode while you hold the shutter.
+    private(set) var quickTaking = false
+    /// QuickTake slid to the lock: it keeps filming after you let go.
+    private(set) var quickLocked = false
+    /// Photos taken so far in a burst (slide the shutter left).
+    private(set) var burstCount = 0
+    /// Auto Macro: the Ultra Wide is making 3× because the subject is too close for the telephoto.
+    private(set) var macroActive = false
+    /// Show the flower button (a close subject at 3×).
+    private(set) var macroAvailable = false
     var statusLine = ""
 
     let session = AVCaptureSession()
@@ -112,7 +122,7 @@ final class CameraManager {
     @ObservationIgnored private var audioInput: AVCaptureDeviceInput?
     @ObservationIgnored private var configuredPlan: CapturePlan?
     @ObservationIgnored private var sessionBias: Float = 0
-    @ObservationIgnored private var captureDelegates: [Int64: PhotoCaptureDelegate] = [:]
+    @ObservationIgnored private var captureDelegates: [Int64: NSObject] = [:]
     @ObservationIgnored private var movieDelegate: MovieRecordingDelegate?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pressureObservation: NSKeyValueObservation?
@@ -135,6 +145,17 @@ final class CameraManager {
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private weak var previewLayer: AVCaptureVideoPreviewLayer?
     @ObservationIgnored private var codeClear: DispatchWorkItem?
+    @ObservationIgnored private var quickPending = false
+    @ObservationIgnored private var burstTask: Task<Void, Never>?
+    @ObservationIgnored private var macroTimer: Timer?
+    @ObservationIgnored private var macroOffByUser = false
+    @ObservationIgnored private var nearSince: Date?
+    @ObservationIgnored private var lastNear = Date.distantPast
+    @ObservationIgnored private var farSince: Date?
+    @ObservationIgnored private var macroEnteredAt: Date?
+    @ObservationIgnored private var macroBaseline: Float?
+    @ObservationIgnored private var macroCooldownUntil = Date.distantPast
+    @ObservationIgnored private var macroExits: [Date] = []
 
     private struct Configured {
         let aspect: CGFloat
@@ -219,6 +240,10 @@ final class CameraManager {
         center.addObserver(forName: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.resetFocusToContinuous()
         }
+
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.macroTick() }
+        RunLoop.main.add(timer, forMode: .common)
+        macroTimer = timer
     }
 
     // MARK: - Zoom / lens mapping
@@ -276,12 +301,15 @@ final class CameraManager {
             lens: lens, profile: profile, deviceZoom: deviceZoom,
             mirror: lens == .front && store.mirrorFront,
             mode: planMode,
-            video: VideoSpec(resolution: store.videoResolution, fps: store.videoFPS, hdr: store.hdrVideo),
+            // QuickTake films HD 30 like Apple's; the Video mode uses your choice.
+            video: quickTaking && mode == .photo
+                ? VideoSpec(resolution: .hd, fps: 30, hdr: false)
+                : VideoSpec(resolution: store.videoResolution, fps: store.videoFPS, hdr: store.hdrVideo),
             sharpCrop: lens == .ultraWide && !hardwareLenses.contains(.wide),
             audio: (planMode.isVideo || live) && micAllowed,
             monitor: monitor,
             torch: planMode.isVideo && lens.isBack ? torchMode : .off,
-            enhancedStabilization: store.enhancedStabilization,
+            enhancedStabilization: store.enhancedStabilization && !(quickTaking && mode == .photo),
             format: format,
             live: live,
             lensCorrection: store.lensCorrection,
@@ -291,7 +319,7 @@ final class CameraManager {
     }
 
     private func currentPlan() -> CapturePlan? {
-        let planMode: CaptureMode = labActive ? .photo : mode
+        let planMode: CaptureMode = labActive ? .photo : (quickTaking ? .video : mode)
         if isFront {
             guard hardwareLenses.contains(.front), let profile = store.profile(for: .front) else { return nil }
             return makePlan(lens: .front, profile: profile, deviceZoom: zoom, mode: planMode, monitor: labActive)
@@ -305,6 +333,10 @@ final class CameraManager {
             // While pinching in (or filming), keep the current lens and zoom digitally so the
             // preview never freezes mid-gesture; the lens switch happens when the fingers lift.
             lens = active
+        }
+        // Auto Macro: the telephoto can't focus this close, the Ultra Wide (cropped in) can.
+        if macroActive, lens == .telephoto, zoom >= base(.telephoto) - 0.01, usableBackLenses.contains(.ultraWide) {
+            lens = .ultraWide
         }
         guard let profile = store.profile(for: lens) else { return nil }
         return makePlan(lens: lens, profile: profile, deviceZoom: zoom / base(lens), mode: planMode, monitor: labActive)
@@ -343,7 +375,7 @@ final class CameraManager {
     }
 
     func setMode(_ newMode: CaptureMode) {
-        guard newMode != mode, !isRecording, !labActive else { return }
+        guard newMode != mode, !isRecording, !labActive, !quickTaking, burstTask == nil else { return }
         cancelCountdown()
         cancelBridge()
         mode = newMode
@@ -410,6 +442,7 @@ final class CameraManager {
         cancelBridge()
         let range = zoomRange
         let clamped = min(max(value, range.lowerBound), range.upperBound)
+        if clamped < base(.telephoto) - 0.01 { resetMacro() }
         if animated, !isFront, !isRecording, let active = activeLens, active.isBack,
            let target = backLens(for: clamped), target != active, abs(clamped - zoom) > 0.01 {
             bridge(from: active, to: target, zoom: clamped)
@@ -478,6 +511,7 @@ final class CameraManager {
         }
         cancelCountdown()
         cancelBridge()
+        resetMacro()
         isFront.toggle()
         zoom = 1
         applyCurrentPlan()
@@ -1040,6 +1074,12 @@ final class CameraManager {
             if photoSafeLevel < 1, plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
                 photoOutput.isFastCapturePrioritizationEnabled = true
             }
+            // Lets the camera tell whether Auto flash would fire (Sharper Zoom can't use the flash).
+            if photoOutput.supportedFlashModes.contains(.auto) {
+                let monitoring = AVCapturePhotoSettings()
+                monitoring.flashMode = .auto
+                photoOutput.photoSettingsForSceneMonitoring = monitoring
+            }
         } else {
             if photoOutput.isZeroShutterLagEnabled { photoOutput.isZeroShutterLagEnabled = false }
             photoOutput.maxPhotoQualityPrioritization = .balanced
@@ -1088,6 +1128,33 @@ final class CameraManager {
                 settings.livePhotoVideoCodecType = .hevc
             }
         }
+        return settings
+    }
+
+    /// Sharper Zoom: the same exposure several times in a row (as many as the camera allows, up to 4).
+    private func makeBracketSettings(format: PhotoFormat) -> AVCapturePhotoBracketSettings? {
+        let output = photoOutput
+        let count = min(4, output.maxBracketedCapturePhotoCount)
+        guard count >= 2 else { return nil }
+        let codec: AVVideoCodecType
+        if format == .jpeg, output.availablePhotoCodecTypes.contains(.jpeg) {
+            codec = .jpeg
+        } else if output.availablePhotoCodecTypes.contains(.hevc) {
+            codec = .hevc
+        } else if output.availablePhotoCodecTypes.contains(.jpeg) {
+            codec = .jpeg
+        } else {
+            return nil
+        }
+        let bias = AVCaptureDevice.currentExposureTargetBias
+        let frames = (0..<count).map { _ in
+            AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: bias)
+        }
+        let settings = AVCapturePhotoBracketSettings(rawPixelFormatType: 0,
+                                                     processedFormat: [AVVideoCodecKey: codec],
+                                                     bracketedSettings: frames)
+        settings.maxPhotoDimensions = output.maxPhotoDimensions
+        settings.photoQualityPrioritization = .speed
         return settings
     }
 
@@ -1262,6 +1329,24 @@ final class CameraManager {
         }
         if gen == currentGeneration(), switching { switching = false }
 
+        // QuickTake: the filming setup is ready, start recording.
+        if quickPending, quickTaking, gen == currentGeneration() {
+            switch outcome {
+            case .configured, .fast:
+                if plan.mode.isVideo {
+                    quickPending = false
+                    startMovie()
+                }
+            case .failed:
+                quickPending = false
+                quickTaking = false
+                quickLocked = false
+                showToast("Couldn't start filming")
+            case .skipped:
+                break
+            }
+        }
+
         // Second half of a 3× → 1× change: the wider lens is open, now zoom it out smoothly.
         if let pending = pendingZoom, holdLens == plan.lens, gen == currentGeneration() {
             pendingZoom = nil
@@ -1305,28 +1390,64 @@ final class CameraManager {
     // MARK: - Photos
 
     func capture() {
+        takePhoto(burst: false)
+    }
+
+    /// One photo, or one frame of a burst (fast, no flash, no Live).
+    private func takePhoto(burst: Bool) {
         guard activeLens != nil else { return }
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
         let photoMode = mode == .photo
-        let flash: AVCaptureDevice.FlashMode = photoMode ? flashMode : .off
+        let flash: AVCaptureDevice.FlashMode = photoMode && !burst ? flashMode : .off
         var quality = photoMode ? store.photoQuality.av : .speed
         if let cap = activeProfile?.quality.av, cap.rawValue < quality.rawValue { quality = cap }
-        let format: PhotoFormat = photoMode ? store.photoFormat : .heif
+        if burst { quality = .speed }
+        var format: PhotoFormat = photoMode ? store.photoFormat : .heif
+        if burst, format == .raw { format = .heif }
         let crop: CGFloat? = photoMode && format != .raw ? store.photoAspect.longToShort : nil
-        let live = photoMode && store.livePhoto
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let live = photoMode && store.livePhoto && !burst
+        // Sharper Zoom: only where the Ultra Wide is cropped in (1×–3× and Auto Macro).
+        let cropped = appliedPlan.map { $0.lens == .ultraWide && $0.sharpCrop && $0.deviceZoom >= 1.5 } ?? false
+        let merge = photoMode && !burst && !isRecording && store.sharperZoom && cropped
+            && format != .raw && !live && flash != .on
+        if !burst { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
 
         sessionQueue.async {
             guard self.deviceInput != nil, self.session.outputs.contains(self.photoOutput) else { return }
-            let settings = self.makePhotoSettings(format: format, flash: flash, quality: quality, live: live)
+            // A burst skips a frame while the camera is still busy with the last ones.
+            if burst, self.captureDelegates.count >= 3 { return }
             if let connection = self.photoOutput.connection(with: .video), let angle,
                connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
 
+            if merge, flash == .off || !self.photoOutput.isFlashScene,
+               let bracket = self.makeBracketSettings(format: format) {
+                let id = bracket.uniqueID
+                let delegate = BracketCaptureDelegate(
+                    willCapture: { DispatchQueue.main.async { self.flashBlink() } },
+                    completion: { frames in
+                        self.sessionQueue.async { self.captureDelegates[id] = nil }
+                        self.saveMerged(frames, jpeg: format == .jpeg, longToShort: crop)
+                    }
+                )
+                self.captureDelegates[id] = delegate
+                self.photoOutput.capturePhoto(with: bracket, delegate: delegate)
+                return
+            }
+
+            let settings = self.makePhotoSettings(format: format, flash: flash, quality: quality, live: live)
             let id = settings.uniqueID
             let delegate = PhotoCaptureDelegate(
-                willCapture: { DispatchQueue.main.async { self.flashBlink() } },
+                willCapture: {
+                    DispatchQueue.main.async {
+                        if burst {
+                            if self.burstTask != nil { self.burstCount += 1 }
+                        } else {
+                            self.flashBlink()
+                        }
+                    }
+                },
                 completion: { data, liveURL, isProxy in
                     self.sessionQueue.async { self.captureDelegates[id] = nil }
                     if let data, isProxy {
@@ -1341,6 +1462,21 @@ final class CameraManager {
             )
             self.captureDelegates[id] = delegate
             self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+        }
+    }
+
+    /// Sharper Zoom: the frames are merged off the main thread; the first one is used if merging can't be done.
+    private func saveMerged(_ frames: [Data], jpeg: Bool, longToShort: CGFloat?) {
+        guard let first = frames.first else {
+            DispatchQueue.main.async { self.showToast("Photo failed · try again") }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let thumb = Self.thumbnail(from: first) {
+                DispatchQueue.main.async { self.thumbnail = thumb }
+            }
+            let merged = frames.count > 1 ? FrameMerger.merge(frames, jpeg: jpeg) : nil
+            self.savePhoto(merged ?? first, liveURL: nil, longToShort: longToShort)
         }
     }
 
@@ -1517,6 +1653,9 @@ final class CameraManager {
     private func recordingEnded() {
         isRecording = false
         recordingStarted = nil
+        quickTaking = false
+        quickLocked = false
+        quickPending = false
         UIApplication.shared.isIdleTimerDisabled = false
         // Back to the right lens for the current zoom.
         applyCurrentPlan()
@@ -1565,6 +1704,164 @@ final class CameraManager {
     private func flashBlink() {
         blink = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.blink = false }
+    }
+
+    // MARK: - QuickTake and burst (hold / slide the shutter in Photo mode)
+
+    func startQuickTake() {
+        guard mode == .photo, !isRecording, !quickTaking, burstTask == nil, activeLens != nil, !labActive else { return }
+        cancelCountdown()
+        cancelBridge()
+        quickTaking = true
+        quickLocked = false
+        quickPending = true
+        applyCurrentPlan()
+    }
+
+    func lockQuickTake() {
+        guard quickTaking, !quickLocked else { return }
+        quickLocked = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func stopQuickTake() {
+        guard quickTaking else { return }
+        if isRecording {
+            stopMovie()
+        } else {
+            quickPending = false
+            quickTaking = false
+            quickLocked = false
+            applyCurrentPlan()
+        }
+    }
+
+    func startBurst() {
+        guard mode == .photo, !isRecording, !quickTaking, burstTask == nil, activeLens != nil, !labActive else { return }
+        cancelCountdown()
+        burstCount = 0
+        burstTask = Task { @MainActor [weak self] in
+            var attempts = 0
+            while attempts < 300, !Task.isCancelled {
+                guard let self else { return }
+                self.takePhoto(burst: true)
+                attempts += 1
+                try? await Task.sleep(nanoseconds: 110_000_000)
+            }
+        }
+    }
+
+    func stopBurst() {
+        guard let task = burstTask else { return }
+        task.cancel()
+        burstTask = nil
+        let count = burstCount
+        burstCount = 0
+        if count > 1 { showToast("\(count) photos") }
+    }
+
+    // MARK: - Auto Macro
+
+    /// The flower button: turn macro off (back to the telephoto) or on again.
+    func toggleMacro() {
+        if macroActive {
+            macroOffByUser = true
+            setMacro(false)
+            macroAvailable = true
+        } else {
+            macroOffByUser = false
+            macroExits = []
+            setMacro(true)
+        }
+    }
+
+    private func setMacro(_ on: Bool) {
+        guard on != macroActive else { return }
+        macroActive = on
+        if on { macroAvailable = true }
+        macroEnteredAt = on ? Date() : nil
+        macroBaseline = nil
+        nearSince = nil
+        farSince = nil
+        applyCurrentPlan()
+    }
+
+    /// Zoomed out of the 3× range, flipped or turned off: start fresh.
+    private func resetMacro() {
+        macroOffByUser = false
+        macroExits = []
+        nearSince = nil
+        farSince = nil
+        if macroAvailable { macroAvailable = false }
+        if macroActive {
+            macroActive = false
+            macroEnteredAt = nil
+            macroBaseline = nil
+        }
+    }
+
+    func macroSettingChanged() {
+        if !store.autoMacro, macroActive || macroAvailable {
+            resetMacro()
+            applyCurrentPlan()
+        }
+    }
+
+    /// Four times a second: is the telephoto stuck at its closest focus (subject too close)?
+    /// And, in macro, has the subject moved away again?
+    private func macroTick() {
+        let eligible = store.autoMacro && ready && !isFront && !labActive && !isRecording && !switching
+            && !quickTaking && holdLens == nil && !pinching
+            && usableBackLenses.contains(.telephoto) && usableBackLenses.contains(.ultraWide)
+            && zoom >= base(.telephoto) - 0.01
+        guard eligible else {
+            nearSince = nil
+            farSince = nil
+            return
+        }
+        let now = Date()
+        if !macroActive {
+            guard activeLens == .telephoto, let tele = devices[.telephoto] else { return }
+            let focusing = tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus
+            let near = focusing && tele.lensPosition <= 0.04
+            if near {
+                lastNear = now
+                if nearSince == nil { nearSince = now }
+            } else {
+                nearSince = nil
+                if macroAvailable, now.timeIntervalSince(lastNear) > 2 { macroAvailable = false }
+            }
+            if let since = nearSince, now.timeIntervalSince(since) >= 0.8 {
+                if !macroAvailable { macroAvailable = true }
+                if !macroOffByUser, now >= macroCooldownUntil { setMacro(true) }
+            }
+        } else {
+            guard activeLens == .ultraWide, let wide = devices[.ultraWide] else { return }
+            let position = wide.lensPosition
+            // Where the Ultra Wide focuses on the close subject (measured once it has settled).
+            if let entered = macroEnteredAt, now.timeIntervalSince(entered) < 1.2 {
+                macroBaseline = position
+                return
+            }
+            guard let baseline = macroBaseline else {
+                macroBaseline = position
+                return
+            }
+            let far = !wide.isAdjustingFocus && position >= baseline + 0.06 && position >= 0.6
+            if far {
+                if farSince == nil { farSince = now }
+            } else {
+                farSince = nil
+            }
+            if let since = farSince, now.timeIntervalSince(since) >= 1.2 {
+                setMacro(false)
+                macroAvailable = false
+                macroCooldownUntil = now.addingTimeInterval(3)
+                macroExits = macroExits.filter { now.timeIntervalSince($0) < 20 } + [now]
+                // It keeps flipping back and forth: leave it to the flower button.
+                if macroExits.count >= 3 { macroOffByUser = true }
+            }
+        }
     }
 
     // MARK: - QR codes

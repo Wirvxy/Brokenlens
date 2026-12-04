@@ -254,6 +254,10 @@ final class LensStore: ObservableObject {
     @Published var showLevel: Bool { didSet { save(showLevel, "showLevel") } }
     /// Shows an "Open" button when the camera sees a QR code.
     @Published var scanCodes: Bool { didSet { save(scanCodes, "scanCodes") } }
+    /// 1×–3× on the Ultra Wide: several frames are merged into one cleaner, sharper photo.
+    @Published var sharperZoom: Bool { didSet { save(sharperZoom, "sharperZoom") } }
+    /// At 3×, a subject too close for the telephoto is filmed by the Ultra Wide (which focuses close).
+    @Published var autoMacro: Bool { didSet { save(autoMacro, "autoMacro") } }
     /// Self-timer in seconds (0 = off). Not remembered between launches, like Apple's Camera.
     @Published var photoTimer = 0
 
@@ -280,6 +284,8 @@ final class LensStore: ObservableObject {
         saveLocation = defaults.object(forKey: "saveLocation") as? Bool ?? true
         showLevel = defaults.object(forKey: "showLevel") as? Bool ?? true
         scanCodes = defaults.object(forKey: "scanCodes") as? Bool ?? true
+        sharperZoom = defaults.object(forKey: "sharperZoom") as? Bool ?? true
+        autoMacro = defaults.object(forKey: "autoMacro") as? Bool ?? true
     }
 
     /// HD ↔ 4K (one tap), separate from the frame rate.

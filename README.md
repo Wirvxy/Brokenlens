@@ -14,6 +14,11 @@ Liquid Glass controls (frosted glass on iOS 17-18).
 - Controls card (⋯): flash, Live Photo, aspect 4:3 / 1:1 / 16:9, timer, exposure, grid,
   photo quality (Maximum / Balanced / Fastest), format (HEIF / JPEG / Apple ProRAW)
 - Fast shutter: zero shutter lag, responsive capture, prepared captures, "Prioritize Faster Shooting"
+- Sharper Zoom: at 1×–3× (made by the Ultra Wide) a quick burst is lined up and merged into one
+  cleaner, sharper photo; moving things are kept from the first frame so they don't ghost
+- Auto Macro: at 3×, when you're too close for the telephoto, the Ultra Wide takes over (flower button
+  to turn it off)
+- QuickTake: hold the shutter in Photo mode to film, slide right to lock, slide left for a burst
 - Lens Correction for the Ultra Wide's edges
 - Video: HD or 4K and 24 / 30 / 60 fps as two separate one-tap buttons, HDR (HLG),
   standard or enhanced stabilization, sound,
@@ -25,9 +30,10 @@ Liquid Glass controls (frosted glass on iOS 17-18).
   leaving the app. Filmstrip, swipe, pinch/double-tap zoom, play, share, favorite, delete,
   Live Photos (LIVE badge, touch and hold to play),
   ⓘ panel like Photos (swipe up: date with Adjust, file name, device and format, lens, size,
-  ISO · mm · ev · ƒ · shutter, map, add or change the location), edit (exposure, highlights, shadows, contrast,
-  brightness, saturation, warmth, tint, sharpness, vignette, auto; saved as a Photos edit you can
-  revert) and a ⋯ menu (copy, duplicate, hide, add to album, adjust date & time).
+  ISO · mm · ev · ƒ · shutter, map, add or change the location), edit (Adjust: exposure, highlights, shadows, contrast,
+  brightness, saturation, warmth, tint, sharpness, vignette, auto · Filters: Vivid, Dramatic (warm/cool),
+  Mono, Silvertone, Noir with strength · Crop: straighten, auto-straighten, rotate, flip, aspect presets;
+  saved as a Photos edit you can revert) and a ⋯ menu (copy, duplicate, hide, add to album, adjust date & time).
   The camera stays live behind it, and the photos on each side are loaded in advance
 - Heat guard: when the phone gets hot, 60 fps drops to 30 so the picture stays smooth
 - Tap to focus like Apple's Camera: a yellow square with a sun; slide up or down to make the

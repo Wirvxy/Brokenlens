@@ -41,10 +41,16 @@ struct CameraView: View {
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
 
+                if panel == nil, !camera.isRecording, camera.macroAvailable || camera.macroActive {
+                    MacroButton()
+                        .position(x: 40, y: m.zoomY)
+                        .transition(.opacity)
+                }
+
                 if panel == nil {
                     ZoomBar()
                         .position(x: m.width / 2, y: m.zoomY)
-                    ShutterButton()
+                    ShutterButton(lockDistance: m.width / 2 - 59)
                         .position(x: m.width / 2, y: m.shutterY)
                     ShutterSideButton(openPanel: openPanel)
                         .position(x: m.width - 59, y: m.shutterY)
@@ -86,6 +92,7 @@ struct CameraView: View {
             .frame(width: m.width, height: m.height)
             .animation(.snappy(duration: 0.3), value: viewfinderRatio)
             .animation(.snappy(duration: 0.25), value: camera.detectedCode)
+            .animation(.easeInOut(duration: 0.2), value: camera.macroAvailable || camera.macroActive)
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -107,6 +114,7 @@ struct CameraView: View {
         .onChange(of: store.lensCorrection) { camera.settingsChanged() }
         .onChange(of: store.fasterShooting) { camera.settingsChanged() }
         .onChange(of: store.scanCodes) { camera.settingsChanged() }
+        .onChange(of: store.autoMacro) { camera.macroSettingChanged() }
         .onChange(of: store.saveLocation) { camera.locationSettingChanged() }
         .onChange(of: library.newestID) { camera.clearThumbnail() }
         .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
@@ -125,7 +133,7 @@ struct CameraView: View {
     }
 
     private var viewfinderRatio: CGFloat {
-        camera.mode.isVideo ? 9.0 / 16.0 : store.photoAspect.portraitRatio
+        camera.mode.isVideo || camera.quickTaking ? 9.0 / 16.0 : store.photoAspect.portraitRatio
     }
 
     private func openPanel() {
@@ -675,33 +683,112 @@ struct ZoomControl: View {
 
 struct ShutterButton: View {
     @Environment(CameraManager.self) private var camera
+    /// How far to slide right to lock QuickTake (to the button beside the shutter).
+    let lockDistance: CGFloat
+    @State private var pressing = false
+    @State private var action = PressAction.none
+    @State private var holdWork: DispatchWorkItem?
+    @State private var dragX: CGFloat = 0
+
+    private enum PressAction { case none, quickTake, burst }
 
     var body: some View {
         let video = camera.mode.isVideo
         let recording = camera.isRecording
-        Button { camera.shutterPressed() } label: {
-            ZStack {
+        let quick = camera.quickTaking
+        let red = video || recording || quick
+        ZStack {
+            Circle()
+                .strokeBorder(CameraStyle.ring, lineWidth: 5)
+                .frame(width: 80, height: 80)
+            if red {
+                RoundedRectangle(cornerRadius: recording && (video || camera.quickLocked) ? 8 : 34, style: .continuous)
+                    .fill(CameraStyle.red)
+                    .frame(width: recording && (video || camera.quickLocked) ? 30 : 67,
+                           height: recording && (video || camera.quickLocked) ? 30 : 67)
+            } else {
                 Circle()
-                    .strokeBorder(CameraStyle.ring, lineWidth: 5)
-                    .frame(width: 80, height: 80)
-                if video || recording {
-                    RoundedRectangle(cornerRadius: recording ? 8 : 34, style: .continuous)
-                        .fill(CameraStyle.red)
-                        .frame(width: recording ? 30 : 67, height: recording ? 30 : 67)
-                } else {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 67, height: 67)
+                    .fill(Color.white)
+                    .frame(width: 67, height: 67)
+                if camera.burstCount > 0 {
+                    Text("\(camera.burstCount)")
+                        .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                        .foregroundColor(.black)
+                        .contentTransition(.numericText())
                 }
             }
-            .frame(width: 84, height: 84)
-            .contentShape(Circle())
-            .animation(.snappy(duration: 0.22), value: recording)
-            .animation(.snappy(duration: 0.22), value: video)
         }
-        .buttonStyle(PressStyle())
-        .disabled(camera.activeLens == nil)
+        .frame(width: 84, height: 84)
+        .scaleEffect(pressing && action == .none && !red ? 0.92 : 1)
+        .offset(x: dragX)
+        .contentShape(Circle())
+        .animation(.snappy(duration: 0.22), value: recording)
+        .animation(.snappy(duration: 0.22), value: video)
+        .animation(.snappy(duration: 0.22), value: quick)
+        .animation(.snappy(duration: 0.22), value: camera.quickLocked)
+        .animation(.snappy(duration: 0.12), value: pressing)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged(changed)
+                .onEnded(ended)
+        )
+        .allowsHitTesting(camera.activeLens != nil)
         .sensoryFeedback(.impact(weight: .medium), trigger: recording)
+        .sensoryFeedback(.selection, trigger: camera.burstCount)
+    }
+
+    /// Photo mode, like Apple's Camera: tap = photo, hold = QuickTake video,
+    /// slide right while filming = lock, slide left = burst.
+    private func changed(_ value: DragGesture.Value) {
+        let photoGestures = camera.mode == .photo && !camera.isRecording && camera.countdown == nil
+        if !pressing {
+            pressing = true
+            action = .none
+            if photoGestures {
+                let work = DispatchWorkItem {
+                    guard pressing, action == .none else { return }
+                    action = .quickTake
+                    camera.startQuickTake()
+                }
+                holdWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+            }
+        }
+        let dx = value.translation.width
+        switch action {
+        case .none:
+            if photoGestures, dx < -28 {
+                holdWork?.cancel()
+                action = .burst
+                camera.startBurst()
+            }
+        case .burst:
+            dragX = max(min(dx, 0), -90)
+        case .quickTake:
+            guard !camera.quickLocked else { return }
+            dragX = min(max(dx, 0), lockDistance)
+            if dx >= lockDistance - 6 {
+                camera.lockQuickTake()
+                withAnimation(.snappy(duration: 0.25)) { dragX = 0 }
+            }
+        }
+    }
+
+    private func ended(_ value: DragGesture.Value) {
+        holdWork?.cancel()
+        holdWork = nil
+        switch action {
+        case .none:
+            let moved = abs(value.translation.width) > 60 || abs(value.translation.height) > 60
+            if !moved { camera.shutterPressed() }
+        case .quickTake:
+            if !camera.quickLocked { camera.stopQuickTake() }
+        case .burst:
+            camera.stopBurst()
+        }
+        pressing = false
+        action = .none
+        withAnimation(.snappy(duration: 0.25)) { dragX = 0 }
     }
 }
 
@@ -711,7 +798,15 @@ struct ShutterSideButton: View {
     let openPanel: () -> Void
 
     var body: some View {
-        if camera.isRecording {
+        if camera.quickTaking && !camera.quickLocked {
+            // Slide the shutter here to keep filming without holding.
+            Image(systemName: "lock.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 47, height: 47)
+                .glassBackground(Circle(), tint: CameraStyle.button)
+                .allowsHitTesting(false)
+        } else if camera.isRecording {
             Button { camera.capture() } label: {
                 Circle()
                     .fill(Color.white)
@@ -728,6 +823,23 @@ struct ShutterSideButton: View {
             }
             .buttonStyle(PressStyle())
         }
+    }
+}
+
+/// The flower: yellow when the Ultra Wide is taking close-ups at 3× (tap to go back to the telephoto).
+struct MacroButton: View {
+    @Environment(CameraManager.self) private var camera
+
+    var body: some View {
+        Button { camera.toggleMacro() } label: {
+            Image(systemName: camera.macroActive ? "camera.macro" : "camera.macro.slash")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(camera.macroActive ? .yellow : .white)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 40, height: 40)
+                .glassBackground(Circle(), tint: CameraStyle.button, interactive: true)
+        }
+        .buttonStyle(PressStyle())
     }
 }
 

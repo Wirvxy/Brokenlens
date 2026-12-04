@@ -23,12 +23,16 @@ struct SettingsView: View {
                     }
                     Toggle("Live Photo", isOn: $store.livePhoto)
                     Toggle("Lens Correction", isOn: $store.lensCorrection)
+                    Toggle("Sharper Zoom", isOn: $store.sharperZoom)
+                    Toggle("Auto Macro", isOn: $store.autoMacro)
                 } header: {
                     Text("Photo")
                 } footer: {
                     Text("Maximum gives the most detail (Deep Fusion and Smart HDR). Faster Shooting lightens the processing only while you press the shutter quickly. ProRAW keeps all the detail for editing (big files, no aspect crop)"
                          + (camera.rawSupported ? "." : "; this lens can't do it, so HEIF is used.")
-                         + " Lens Correction straightens the Ultra Wide's curved edges.")
+                         + " Lens Correction straightens the Ultra Wide's curved edges."
+                         + " Sharper Zoom merges a quick burst into one cleaner photo at 1×–3× (when the Ultra Wide makes them)."
+                         + " Auto Macro switches to the Ultra Wide when you're too close for the 3× lens; tap the flower to turn it off.")
                 }
 
                 Section {
