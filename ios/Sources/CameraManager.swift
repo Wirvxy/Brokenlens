@@ -90,7 +90,7 @@ final class CameraManager {
     private(set) var quickLocked = false
     /// Photos taken so far in a burst (slide the shutter left).
     private(set) var burstCount = 0
-    /// Auto Macro: the Ultra Wide is making 3× because the subject is too close for the telephoto.
+    /// Auto Macro: the Ultra Wide is making 3× (same framing, yellow flower) because the subject is too close for the telephoto.
     private(set) var macroActive = false
     /// "Show camera info on screen": live focus reading (to see what Auto Macro sees).
     private(set) var focusReadout = ""
