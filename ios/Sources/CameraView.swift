@@ -41,7 +41,7 @@ struct CameraView: View {
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
 
-                if panel == nil, !camera.isRecording, camera.macroAvailable || camera.macroActive {
+                if panel == nil, !camera.isRecording, camera.macroOffered {
                     MacroButton()
                         .position(x: 40, y: m.zoomY)
                         .transition(.opacity)
@@ -92,7 +92,7 @@ struct CameraView: View {
             .frame(width: m.width, height: m.height)
             .animation(.snappy(duration: 0.3), value: viewfinderRatio)
             .animation(.snappy(duration: 0.25), value: camera.detectedCode)
-            .animation(.easeInOut(duration: 0.2), value: camera.macroAvailable || camera.macroActive)
+            .animation(.easeInOut(duration: 0.2), value: camera.macroOffered)
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -523,6 +523,14 @@ struct Notices: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 12)
                 }
+                if !camera.focusReadout.isEmpty {
+                    Text(camera.focusReadout)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.6)))
+                        .foregroundColor(.white)
+                }
                 if let note = camera.servingNote {
                     Text(note)
                         .font(.caption2.weight(.semibold))
@@ -854,7 +862,7 @@ struct MacroButton: View {
 
     var body: some View {
         Button { camera.toggleMacro() } label: {
-            Image(systemName: camera.macroActive ? "camera.macro" : "camera.macro.slash")
+            Image(systemName: "camera.macro")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundColor(camera.macroActive ? .yellow : .white)
                 .contentTransition(.symbolEffect(.replace))

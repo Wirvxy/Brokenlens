@@ -90,8 +90,8 @@ final class CameraManager {
     private(set) var burstCount = 0
     /// Auto Macro: the Ultra Wide is making 3× because the subject is too close for the telephoto.
     private(set) var macroActive = false
-    /// Show the flower button (a close subject at 3×).
-    private(set) var macroAvailable = false
+    /// "Show camera info on screen": live focus reading (to see what Auto Macro sees).
+    private(set) var focusReadout = ""
     var statusLine = ""
 
     let session = AVCaptureSession()
@@ -150,10 +150,10 @@ final class CameraManager {
     @ObservationIgnored private var macroTimer: Timer?
     @ObservationIgnored private var macroOffByUser = false
     @ObservationIgnored private var nearSince: Date?
-    @ObservationIgnored private var lastNear = Date.distantPast
+    @ObservationIgnored private var manualMacro = false
+    @ObservationIgnored private var focusSamples: [FocusSample] = []
     @ObservationIgnored private var farSince: Date?
     @ObservationIgnored private var macroEnteredAt: Date?
-    @ObservationIgnored private var macroBaseline: Float?
     @ObservationIgnored private var macroCooldownUntil = Date.distantPast
     @ObservationIgnored private var macroExits: [Date] = []
 
@@ -1762,15 +1762,29 @@ final class CameraManager {
 
     // MARK: - Auto Macro
 
-    /// The flower button: turn macro off (back to the telephoto) or on again.
+    private struct FocusSample {
+        let time: Date
+        let position: Float
+        let adjusting: Bool
+    }
+
+    /// The flower button shows at 3× and beyond (when both lenses can be used), so macro can always
+    /// be switched by hand too: yellow = the Ultra Wide is taking the close-up.
+    var macroOffered: Bool {
+        macroActive || (store.autoMacro && ready && !isFront && !labActive
+            && usableBackLenses.contains(.telephoto) && usableBackLenses.contains(.ultraWide)
+            && zoom >= base(.telephoto) - 0.01)
+    }
+
+    /// The flower button.
     func toggleMacro() {
         if macroActive {
             macroOffByUser = true
             setMacro(false)
-            macroAvailable = true
         } else {
             macroOffByUser = false
             macroExits = []
+            manualMacro = true
             setMacro(true)
         }
     }
@@ -1778,38 +1792,56 @@ final class CameraManager {
     private func setMacro(_ on: Bool) {
         guard on != macroActive else { return }
         macroActive = on
-        if on { macroAvailable = true }
+        if !on { manualMacro = false }
         macroEnteredAt = on ? Date() : nil
-        macroBaseline = nil
         nearSince = nil
         farSince = nil
+        focusSamples.removeAll()
+        UISelectionFeedbackGenerator().selectionChanged()
         applyCurrentPlan()
     }
 
     /// Zoomed out of the 3× range, flipped or turned off: start fresh.
     private func resetMacro() {
         macroOffByUser = false
+        manualMacro = false
         macroExits = []
         nearSince = nil
         farSince = nil
-        if macroAvailable { macroAvailable = false }
+        focusSamples.removeAll()
         if macroActive {
             macroActive = false
             macroEnteredAt = nil
-            macroBaseline = nil
         }
     }
 
     func macroSettingChanged() {
-        if !store.autoMacro, macroActive || macroAvailable {
+        if !store.autoMacro, macroActive {
             resetMacro()
             applyCurrentPlan()
         }
     }
 
-    /// Four times a second: is the telephoto stuck at its closest focus (subject too close)?
-    /// And, in macro, has the subject moved away again?
+    /// Where the Ultra Wide focuses for a subject about 1.6× farther than the telephoto's closest
+    /// distance (focus position goes roughly with 1 ÷ distance: 0 = closest, 1 = far away).
+    private var macroExitPosition: Float {
+        let wideMin = Float(devices[.ultraWide]?.minimumFocusDistance ?? -1)
+        let teleMin = Float(devices[.telephoto]?.minimumFocusDistance ?? -1)
+        guard wideMin > 0, teleMin > 0 else { return 0.95 }
+        return min(0.97, max(0.8, 1 - wideMin / (teleMin * 1.6)))
+    }
+
+    /// Four times a second. Apps can't read how far away the subject is, so the telephoto's focus tells:
+    /// it sits at (or near) its closest setting, or keeps hunting there without settling → too close.
     private func macroTick() {
+        if store.showInfo, let lens = activeLens, let device = devices[lens] {
+            let text = String(format: "focus %.2f", device.lensPosition)
+                + (device.isAdjustingFocus ? " ⟳" : "") + (macroActive ? " · macro" : "")
+            if text != focusReadout { focusReadout = text }
+        } else if !focusReadout.isEmpty {
+            focusReadout = ""
+        }
+
         let eligible = store.autoMacro && ready && !isFront && !labActive && !isRecording && !switching
             && !quickTaking && holdLens == nil && !pinching
             && usableBackLenses.contains(.telephoto) && usableBackLenses.contains(.ultraWide)
@@ -1817,49 +1849,57 @@ final class CameraManager {
         guard eligible else {
             nearSince = nil
             farSince = nil
+            focusSamples.removeAll()
             return
         }
         let now = Date()
         if !macroActive {
-            guard activeLens == .telephoto, let tele = devices[.telephoto] else { return }
-            let focusing = tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus
-            let near = focusing && tele.lensPosition <= 0.04
-            if near {
-                lastNear = now
+            guard activeLens == .telephoto, let tele = devices[.telephoto], !macroOffByUser, now >= macroCooldownUntil,
+                  tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus else {
+                nearSince = nil
+                focusSamples.removeAll()
+                return
+            }
+            let position = tele.lensPosition
+            focusSamples.append(FocusSample(time: now, position: position, adjusting: tele.isAdjustingFocus))
+            focusSamples.removeAll { now.timeIntervalSince($0.time) > 2 }
+
+            // 1. Parked at (or near) its closest focus.
+            if position <= 0.15 {
                 if nearSince == nil { nearSince = now }
             } else {
                 nearSince = nil
-                if macroAvailable, now.timeIntervalSince(lastNear) > 2 { macroAvailable = false }
             }
-            if let since = nearSince, now.timeIntervalSince(since) >= 0.8 {
-                if !macroAvailable { macroAvailable = true }
-                if !macroOffByUser, now >= macroCooldownUntil { setMacro(true) }
+            let parked = nearSince.map { now.timeIntervalSince($0) >= 0.7 } ?? false
+            // 2. Hunting near its closest focus and never settling.
+            let span = focusSamples.first.map { now.timeIntervalSince($0.time) } ?? 0
+            let busy = Double(focusSamples.filter { $0.adjusting }.count) / Double(max(focusSamples.count, 1))
+            let closest = focusSamples.map(\.position).min() ?? 1
+            let hunting = span >= 1.5 && busy >= 0.7 && closest <= 0.3
+
+            if parked || hunting {
+                manualMacro = false
+                setMacro(true)
             }
         } else {
-            guard activeLens == .ultraWide, let wide = devices[.ultraWide] else { return }
-            let position = wide.lensPosition
-            // Where the Ultra Wide focuses on the close subject (measured once it has settled).
-            if let entered = macroEnteredAt, now.timeIntervalSince(entered) < 1.2 {
-                macroBaseline = position
+            // Turned on by hand: stays until you tap the flower or zoom out.
+            guard !manualMacro, activeLens == .ultraWide, let wide = devices[.ultraWide] else {
+                farSince = nil
                 return
             }
-            guard let baseline = macroBaseline else {
-                macroBaseline = position
-                return
-            }
-            let far = !wide.isAdjustingFocus && position >= baseline + 0.06 && position >= 0.6
+            if let entered = macroEnteredAt, now.timeIntervalSince(entered) < 1.5 { return } // let it focus first
+            let far = !wide.isAdjustingFocus && wide.lensPosition >= macroExitPosition
             if far {
                 if farSince == nil { farSince = now }
             } else {
                 farSince = nil
             }
-            if let since = farSince, now.timeIntervalSince(since) >= 1.2 {
+            if let since = farSince, now.timeIntervalSince(since) >= 1.5 {
                 setMacro(false)
-                macroAvailable = false
-                macroCooldownUntil = now.addingTimeInterval(3)
-                macroExits = macroExits.filter { now.timeIntervalSince($0) < 20 } + [now]
+                macroCooldownUntil = now.addingTimeInterval(4)
+                macroExits = macroExits.filter { now.timeIntervalSince($0) < 30 } + [now]
                 // It keeps flipping back and forth: leave it to the flower button.
-                if macroExits.count >= 3 { macroOffByUser = true }
+                if macroExits.count >= 2 { macroOffByUser = true }
             }
         }
     }
