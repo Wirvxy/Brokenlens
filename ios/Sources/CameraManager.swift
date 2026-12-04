@@ -128,8 +128,11 @@ final class CameraManager {
         let aspect: CGFloat
         let flash: Bool
         let torch: Bool
-        let live: Bool
-        let raw: Bool
+        var live: Bool
+        var raw: Bool
+        /// What really got switched on (checked after the new setup is committed).
+        var liveOn = false
+        var rawOn = false
         let video: VideoSpec?
         let info: String
     }
@@ -354,11 +357,7 @@ final class CameraManager {
         if store.livePhoto {
             if store.photoFormat == .raw { store.photoFormat = .heif }
             askForMicrophone()
-            if liveSupported || activeLens == nil {
-                showToast("Live On")
-            } else {
-                showToast("Live On · not available on the \(activeLens?.name ?? "this lens")")
-            }
+            showToast("Live On")
         } else {
             showToast("Live Off")
         }
@@ -741,12 +740,27 @@ final class CameraManager {
             return .fast
         }
 
-        guard let result = configure(plan) else {
+        guard var result = configure(plan) else {
             configuredPlan = nil
             return .failed
         }
         configuredPlan = plan
         monitor.reset()
+        if plan.mode == .photo, !plan.monitor {
+            // Live Photo / RAW support only shows once the new setup is committed: switch on what's missing now.
+            let wantLive = plan.live && !photoOutput.isLivePhotoCaptureEnabled && photoOutput.isLivePhotoCaptureSupported
+            let wantRaw = plan.format == .raw && !photoOutput.isAppleProRAWEnabled && photoOutput.isAppleProRAWSupported
+            if wantLive || wantRaw {
+                session.beginConfiguration()
+                if wantLive { photoOutput.isLivePhotoCaptureEnabled = true }
+                if wantRaw { photoOutput.isAppleProRAWEnabled = true }
+                session.commitConfiguration()
+            }
+            result.live = photoOutput.isLivePhotoCaptureSupported
+            result.raw = photoOutput.isAppleProRAWSupported
+            result.liveOn = photoOutput.isLivePhotoCaptureEnabled
+            result.rawOn = photoOutput.isAppleProRAWEnabled
+        }
         if !session.isRunning { session.startRunning() }
         if plan.mode == .photo, !plan.monitor {
             // Get the photo pipeline ready now, so the first shot is as fast as the next ones.
@@ -780,8 +794,13 @@ final class CameraManager {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        if session.sessionPreset != .inputPriority, session.canSetSessionPreset(.inputPriority) {
-            session.sessionPreset = .inputPriority
+        // Live Photo and Apple ProRAW: let iOS choose its own photo mode (the one Apple's Camera uses).
+        // They fail on the Ultra Wide's heavy full-sensor stream and aren't offered on the plain ones.
+        let photoPreset = plan.mode == .photo && !plan.monitor && (plan.live || plan.format == .raw)
+            && plan.profile.resolution == .max
+        let preset: AVCaptureSession.Preset = photoPreset ? .photo : .inputPriority
+        if session.sessionPreset != preset, session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
         }
         if plan.mode.isVideo { relaxPhotoOutput() }
 
@@ -826,7 +845,7 @@ final class CameraManager {
                     device.activeFormat = choice.format
                     applied = choice.spec
                 }
-            } else {
+            } else if !photoPreset {
                 // When the Ultra Wide makes 1×–3× for the missing main lens, give it its
                 // full-sensor stream so the zoomed-in view stays sharp. Live Photo and RAW can't run
                 // on that heavy stream (the camera fails with -11800), so they get the normal one.
@@ -1181,8 +1200,18 @@ final class CameraManager {
             flashSupported = result.flash
             torchSupported = result.torch
             if plan.mode == .photo && !plan.monitor {
-                liveSupported = result.live
-                rawSupported = result.raw
+                liveSupported = result.live || result.liveOn
+                // The back lenses of Pro iPhones all do ProRAW; it's offered even when today's
+                // sensor mode doesn't report it, because choosing RAW switches to one that does.
+                rawSupported = plan.lens.isBack || result.raw || result.rawOn
+                if !labActive, plan.format == .raw, !result.rawOn {
+                    store.photoFormat = .heif
+                    showToast("RAW isn't available on the \(plan.lens.name) · using HEIF")
+                }
+                if !labActive, plan.live, !result.liveOn {
+                    store.livePhoto = false
+                    showToast("Live Photo isn't available on the \(plan.lens.name)")
+                }
             }
             if aeafLocked { aeafLocked = false }
             // A new lens starts metering the whole picture again: the focus square goes away.
