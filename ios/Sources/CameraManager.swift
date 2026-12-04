@@ -105,9 +105,9 @@ final class CameraManager {
     @ObservationIgnored private var movieDelegate: MovieRecordingDelegate?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var pressureObservation: NSKeyValueObservation?
-    /// Session queue only: set after a camera error in photo mode, turns off responsive capture
-    /// and fast-capture priority so the camera keeps working.
-    @ObservationIgnored private var photoExtrasOff = false
+    /// Session queue only. Goes up after a camera error in photo mode so the camera heals itself:
+    /// 1 = no responsive capture / fast-capture priority and the normal (lighter) sensor mode.
+    @ObservationIgnored private var photoSafeLevel = 0
 
     // MARK: Main-thread helpers
     @ObservationIgnored private var appliedPlan: CapturePlan?
@@ -169,18 +169,31 @@ final class CameraManager {
         let center = NotificationCenter.default
         center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] note in
             guard let self else { return }
-            let code = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            var text = error.map { "Camera error \($0.code)" } ?? "Camera error"
+            if let inner = error?.userInfo[NSUnderlyingErrorKey] as? NSError { text += " (\(inner.code))" }
+            let message = text
             self.sessionQueue.async {
-                // A photo setup this phone didn't like: rebuild it once without the extra speed features.
-                if self.configuredPlan?.mode == .photo, !self.photoExtrasOff {
-                    self.photoExtrasOff = true
+                let photoPlan = self.configuredPlan?.mode == .photo ? self.configuredPlan : nil
+                if photoPlan != nil, self.photoSafeLevel < 1 {
+                    // Step 1: rebuild once in the lighter, safer photo setup.
+                    self.photoSafeLevel = 1
                     self.configuredPlan = nil
                     DispatchQueue.main.async { self.applyCurrentPlan() }
                     return
                 }
-                DispatchQueue.main.async {
-                    if let code { self.showToast("Camera error \(code) · restarting") }
+                if let plan = photoPlan, plan.live || plan.format == .raw {
+                    // Step 2: this lens can't do Live / RAW here: turn it off rather than keep failing.
+                    DispatchQueue.main.async {
+                        let feature = plan.live ? "Live Photo" : "RAW"
+                        if plan.live { self.store.livePhoto = false }
+                        if plan.format == .raw { self.store.photoFormat = .heif }
+                        self.showToast("\(feature) isn't working on the \(plan.lens.name) · turned off")
+                        self.settingsChanged()
+                    }
+                    return
                 }
+                DispatchQueue.main.async { self.showToast(message + " · restarting") }
                 if !self.session.isRunning { self.session.startRunning() }
             }
         }
@@ -815,8 +828,10 @@ final class CameraManager {
                 }
             } else {
                 // When the Ultra Wide makes 1×–3× for the missing main lens, give it its
-                // full-sensor stream so the zoomed-in view stays sharp.
-                let maxPreviewWidth: Int32 = plan.sharpCrop ? 4032 : 2016
+                // full-sensor stream so the zoomed-in view stays sharp. Live Photo and RAW can't run
+                // on that heavy stream (the camera fails with -11800), so they get the normal one.
+                let fullSensor = plan.sharpCrop && !plan.live && plan.format != .raw && photoSafeLevel < 1
+                let maxPreviewWidth: Int32 = fullSensor ? 4032 : 2016
                 if let format = Self.pickFormat(device, plan.profile.resolution, maxPreviewWidth: maxPreviewWidth) {
                     device.activeFormat = format
                 }
@@ -969,10 +984,10 @@ final class CameraManager {
             }
             // The next photo can start while the last one is still processing.
             // (Switched off for good if this phone's camera ever errors with them on.)
-            if !photoExtrasOff, photoOutput.isResponsiveCaptureSupported {
+            if photoSafeLevel < 1, photoOutput.isResponsiveCaptureSupported {
                 photoOutput.isResponsiveCaptureEnabled = true
             }
-            if !photoExtrasOff, plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
+            if photoSafeLevel < 1, plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
                 photoOutput.isFastCapturePrioritizationEnabled = true
             }
         } else {
