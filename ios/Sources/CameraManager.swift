@@ -159,10 +159,22 @@ final class CameraManager {
     @ObservationIgnored private var macroCooldownUntil = Date.distantPast
     @ObservationIgnored private var macroExits: [Date] = []
     @ObservationIgnored private var sharpSince: Date?
-    /// Auto Macro jumped from 3× to 0.5×: the zoom to go back to once the subject is far enough.
-    @ObservationIgnored private var jumpReturnZoom: CGFloat?
-    @ObservationIgnored private var jumpedAt: Date?
-    @ObservationIgnored private var jumpBacks: [Date] = []
+    /// Auto Macro handed back to the 3× lens by itself (or you tapped the yellow flower): when,
+    /// to learn whether that happened too early or too late.
+    @ObservationIgnored private var autoExitAt: Date?
+    @ObservationIgnored private var manualExitAt: Date?
+    /// The 3× blur check was running when the camera hit an error: it stays off until the app restarts.
+    @ObservationIgnored private var focusCheckOff = false
+    /// Where the Ultra Wide's focus settles while you use it normally (to learn "far away" for this lens).
+    @ObservationIgnored private var wideFocusLog: [Float] = []
+    @ObservationIgnored private var wideFocusNew = 0
+    /// The Ultra Wide's focus position for far-away things: about 0.84 on the 13 Pro (1.0 is past infinity).
+    @ObservationIgnored private var wideFar: Float = {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "macro.wideFar") == nil ? 0.84 : defaults.float(forKey: "macro.wideFar")
+    }()
+    /// Learned nudge to the switch-back point (+ = wait until farther away).
+    @ObservationIgnored private var macroReturnBias: Float = UserDefaults.standard.float(forKey: "macro.returnBias")
     /// The 3× sharpness readings of the last second (nil = too plain to judge).
     @ObservationIgnored private var sharpSamples: [(time: Date, value: Double?)] = []
     @ObservationIgnored private var tickLens: LensKind?
@@ -224,6 +236,17 @@ final class CameraManager {
             var text = error.map { "Camera error \($0.code)" } ?? "Camera error"
             if let inner = error?.userInfo[NSUnderlyingErrorKey] as? NSError { text += " (\(inner.code))" }
             let message = text
+            if self.appliedPlan?.focusCheck == true, !self.focusCheckOff {
+                // The 3× blur check was running: rebuild without it (and in the lighter photo setup).
+                // Auto Macro then goes by the focus alone, and the info line says so.
+                self.focusCheckOff = true
+                self.sessionQueue.async {
+                    if self.photoSafeLevel < 1 { self.photoSafeLevel = 1 }
+                    self.configuredPlan = nil
+                    DispatchQueue.main.async { self.applyCurrentPlan() }
+                }
+                return
+            }
             self.sessionQueue.async {
                 let photoPlan = self.configuredPlan?.mode == .photo ? self.configuredPlan : nil
                 if photoPlan != nil, self.photoSafeLevel < 1 {
@@ -327,6 +350,7 @@ final class CameraManager {
             fastShooting: store.fasterShooting,
             scanCodes: photo && store.scanCodes,
             focusCheck: photo && lens == .telephoto && store.autoMacro && usableBackLenses.contains(.ultraWide)
+                && !focusCheckOff
         )
     }
 
@@ -452,7 +476,6 @@ final class CameraManager {
 
     func setZoom(_ value: CGFloat, animated: Bool = false) {
         cancelBridge()
-        jumpReturnZoom = nil // you chose a zoom: Auto Macro won't jump back on its own
         let range = zoomRange
         let clamped = min(max(value, range.lowerBound), range.upperBound)
         if clamped < base(.telephoto) - 0.01 { resetMacro() }
@@ -905,8 +928,9 @@ final class CameraManager {
         // Only the outputs this mode needs: every extra one costs smoothness.
         setOutput(photoOutput, attached: true)
         setOutput(movieOutput, attached: plan.mode.isVideo)
-        // Auto Macro looks at the 3× picture to tell when it's too close to focus (off after a camera error).
-        let focusCheck = plan.focusCheck && !plan.monitor && photoSafeLevel < 1
+        // Auto Macro looks at the 3× picture to tell when it's too close to focus
+        // (off for good only if the camera had an error while it was running).
+        let focusCheck = plan.focusCheck && !plan.monitor
         monitor.setFocusCheck(focusCheck)
         setOutput(videoOutput, attached: plan.monitor || focusCheck)
         // QR codes: off after a camera error (one less thing for the camera to run).
@@ -1795,6 +1819,9 @@ final class CameraManager {
     /// The flower button.
     func toggleMacro() {
         if macroActive {
+            // Like Apple's: tapping the yellow flower goes back to the 3× lens, and Auto Macro waits
+            // until the 3× picture is sharp again (you moved away) before it can switch by itself.
+            if !manualMacro { manualExitAt = Date() }
             macroOffByUser = true
             setMacro(false)
         } else {
@@ -1821,8 +1848,8 @@ final class CameraManager {
 
     /// Zoomed out of the 3× range, flipped or turned off: start fresh.
     private func resetMacro() {
-        jumpReturnZoom = nil
-        jumpedAt = nil
+        autoExitAt = nil
+        manualExitAt = nil
         macroOffByUser = false
         manualMacro = false
         macroExits = []
@@ -1843,13 +1870,53 @@ final class CameraManager {
         applyCurrentPlan()
     }
 
-    /// Where the Ultra Wide focuses for a subject about 1.6× farther than the telephoto's closest
-    /// distance (focus position goes roughly with 1 ÷ distance: 0 = closest, 1 = far away).
+    /// The Ultra Wide focus position at which the subject is far enough for the 3× lens again.
+    /// Apple's Camera decides by distance against each lens's closest focus (3× ≈ 60 cm, Ultra Wide 2 cm);
+    /// apps can't read the distance, but the Ultra Wide's focus position goes roughly with 1 ÷ distance:
+    /// 0 at its closest focus, `wideFar` for far away. Back to 3× at about 1.3× the 3×'s closest focus,
+    /// nudged later if it came back too early before (or sooner if you had to tap the flower).
     private var macroExitPosition: Float {
         let wideMin = Float(devices[.ultraWide]?.minimumFocusDistance ?? -1)
         let teleMin = Float(devices[.telephoto]?.minimumFocusDistance ?? -1)
-        guard wideMin > 0, teleMin > 0 else { return 0.95 }
-        return min(0.97, max(0.8, 1 - wideMin / (teleMin * 1.6)))
+        let closest = wideMin > 0 ? wideMin : 20
+        let teleClosest = teleMin > 0 ? teleMin : 600
+        let position = wideFar * (1 - closest / (teleClosest * 1.3)) + macroReturnBias
+        return min(wideFar - 0.004, position)
+    }
+
+    private func nudgeReturn(_ step: Float) {
+        macroReturnBias = min(0.03, max(-0.03, macroReturnBias + step))
+        UserDefaults.standard.set(macroReturnBias, forKey: "macro.returnBias")
+    }
+
+    /// While you use the Ultra Wide normally (most things are far away), note where its focus settles:
+    /// the upper part of that is this lens's "far away" position.
+    private func learnWideFar(now: Date) {
+        guard activeLens == .ultraWide, !macroActive, !switching, !labActive, !aeafLocked,
+              now.timeIntervalSince(lensSince) >= 1, let wide = devices[.ultraWide],
+              wide.focusMode == .continuousAutoFocus, !wide.isAdjustingFocus else { return }
+        let position = wide.lensPosition
+        guard position > 0.05, position < 0.995 else { return } // 1.0 = not focused yet
+        wideFocusLog.append(position)
+        if wideFocusLog.count > 600 { wideFocusLog.removeFirst(wideFocusLog.count - 600) }
+        wideFocusNew += 1
+        guard wideFocusLog.count >= 120, wideFocusNew >= 20 else { return } // every 5 s of use
+        wideFocusNew = 0
+        let sorted = wideFocusLog.sorted()
+        let measured = sorted[(sorted.count - 1) * 3 / 4]
+        wideFar = min(0.99, max(0.6, wideFar * 0.7 + measured * 0.3))
+        UserDefaults.standard.set(wideFar, forKey: "macro.wideFar")
+    }
+
+    /// Too close for the 3×: the Ultra Wide takes over with the same framing (flower turns yellow).
+    private func enterAutoMacro(now: Date) {
+        // It came straight back after handing over to the 3× by itself: the subject was still
+        // too close, so next time wait until it's a little farther.
+        if let handedBack = autoExitAt, now.timeIntervalSince(handedBack) < 10 { nudgeReturn(0.006) }
+        autoExitAt = nil
+        manualExitAt = nil
+        manualMacro = false
+        setMacro(true)
     }
 
     /// The last second of 3× sharpness readings: about 0.06+ when sharp, about 0.03 badly out of focus.
@@ -1866,9 +1933,10 @@ final class CameraManager {
         return (mean, mean < 0.04 && highest < 0.055, mean >= 0.05 && lowest >= 0.04)
     }
 
-    /// Four times a second. Apps can't read how far away the subject is, so the 3× picture tells:
-    /// it stays blurry although the telephoto has focused (or keeps trying) → too close for it.
-    /// On the Ultra Wide, its focus position tells when the subject is far enough again.
+    /// Four times a second. Apps can't read how far away the subject is (Apple's Camera can, from all
+    /// its lenses at once), so the 3× picture tells: it stays blurry although the telephoto has focused
+    /// (or keeps trying) → too close for it. On the Ultra Wide, its focus position tells when the
+    /// subject is far enough again.
     private func macroTick() {
         let now = Date()
         if activeLens != tickLens {
@@ -1876,6 +1944,7 @@ final class CameraManager {
             lensSince = now
             sharpSamples.removeAll()
         }
+        learnWideFar(now: now)
         let tele = devices[.telephoto]
         let checking = appliedPlan?.focusCheck == true && activeLens == .telephoto && tele != nil
         if checking, let tele {
@@ -1897,46 +1966,19 @@ final class CameraManager {
                 } else {
                     text += " · sharp –"
                 }
-                if macroOffByUser { text += " · auto off" }
+            } else if lens == .telephoto, store.autoMacro, mode == .photo, focusCheckOff {
+                text += " · blur check off (camera error)"
             }
-            if macroActive { text += " · macro" }
-            if jumpReturnZoom != nil { text += String(format: " · back to 3× at %.2f", macroExitPosition) }
+            if lens == .telephoto, store.autoMacro {
+                if macroOffByUser { text += " · auto off" }
+                if aeafLocked { text += " · AE/AF lock" }
+            }
+            if macroActive {
+                text += manualMacro ? " · macro" : String(format: " · macro · 3× at %.2f", macroExitPosition)
+            }
             if text != focusReadout { focusReadout = text }
         } else if !focusReadout.isEmpty {
             focusReadout = ""
-        }
-
-        // Jumped to 0.5× because the 3× couldn't focus: back to 3× once the subject is far enough
-        // (the Ultra Wide's focus moves out past where the 3× can focus again).
-        if let back = jumpReturnZoom {
-            guard store.autoMacro, ready, !isFront, !labActive, !isRecording, !quickTaking else {
-                jumpReturnZoom = nil // you're using 0.5× now
-                farSince = nil
-                return
-            }
-            guard !switching, holdLens == nil, pendingZoom == nil, !pinching, activeLens == .ultraWide,
-                  let wide = devices[.ultraWide], let jumped = jumpedAt, now.timeIntervalSince(jumped) >= 2 else {
-                farSince = nil
-                return
-            }
-            let far = !wide.isAdjustingFocus && wide.lensPosition >= macroExitPosition
-            if far {
-                if farSince == nil { farSince = now }
-            } else {
-                farSince = nil
-            }
-            if let since = farSince, now.timeIntervalSince(since) >= 1.5 {
-                farSince = nil
-                jumpBacks = jumpBacks.filter { now.timeIntervalSince($0) < 30 } + [now]
-                macroCooldownUntil = now.addingTimeInterval(3)
-                setZoom(back, animated: true)
-                // It keeps going back and forth: leave it to you until the 3× is sharp again.
-                if jumpBacks.count >= 3 {
-                    macroOffByUser = true
-                    jumpBacks = []
-                }
-            }
-            return
         }
 
         let eligible = store.autoMacro && ready && !isFront && !labActive && !isRecording && !switching
@@ -1951,11 +1993,10 @@ final class CameraManager {
             focusSamples.removeAll()
             return
         }
-        // The flower (by hand) keeps 3× framing on the Ultra Wide until you tap it again or zoom out.
-        guard !macroActive else { return }
-        do {
-            // Long-press AE/AF Lock (focus locked) is left alone.
-            guard activeLens == .telephoto, let tele, now >= macroCooldownUntil,
+
+        if !macroActive {
+            // Long-press AE/AF Lock is left alone.
+            guard activeLens == .telephoto, let tele, now >= macroCooldownUntil, !aeafLocked,
                   now.timeIntervalSince(lensSince) >= 0.6,
                   tele.focusMode == .continuousAutoFocus || tele.focusMode == .autoFocus else {
                 nearSince = nil
@@ -1964,6 +2005,20 @@ final class CameraManager {
                 return
             }
             if checking {
+                // Sharp right after the last hand-over to the 3×: that switch-back point was right.
+                // Sharp right after you tapped the yellow flower: it could have switched back sooner.
+                if let handedBack = autoExitAt, now.timeIntervalSince(handedBack) >= 10 { autoExitAt = nil }
+                if let tapped = manualExitAt, now.timeIntervalSince(tapped) >= 8 { manualExitAt = nil }
+                if sharp.clear {
+                    if autoExitAt != nil {
+                        autoExitAt = nil
+                        nudgeReturn(-0.002)
+                    }
+                    if manualExitAt != nil {
+                        manualExitAt = nil
+                        nudgeReturn(-0.004)
+                    }
+                }
                 // You turned macro off, then the 3× got sharp again (moved away): Auto Macro may come back.
                 if macroOffByUser, sharp.clear {
                     if sharpSince == nil { sharpSince = now }
@@ -1979,7 +2034,7 @@ final class CameraManager {
                 // not a far-away blur like fog.
                 let near = tele.isAdjustingFocus || tele.lensPosition <= 0.7
                 if sharp.blurry, near, !macroOffByUser {
-                    jumpToUltraWide(now: now)
+                    enterAutoMacro(now: now)
                 }
                 return
             }
@@ -2008,19 +2063,34 @@ final class CameraManager {
             let hunting = span >= 1.5 && busy >= 0.7 && closest <= 0.3
 
             if parked || hunting {
-                jumpToUltraWide(now: now)
+                enterAutoMacro(now: now)
+            }
+        } else {
+            // Switched on by itself: back to the 3× lens once the subject is far enough, like Apple's.
+            // (Turned on with the flower: stays until you tap it again or zoom out.)
+            guard !manualMacro, activeLens == .ultraWide, let wide = devices[.ultraWide] else {
+                farSince = nil
+                return
+            }
+            if let entered = macroEnteredAt, now.timeIntervalSince(entered) < 1.5 { return } // let it focus first
+            let far = !wide.isAdjustingFocus && wide.lensPosition >= macroExitPosition
+            if far {
+                if farSince == nil { farSince = now }
+            } else {
+                farSince = nil
+            }
+            if let since = farSince, now.timeIntervalSince(since) >= 1.0 {
+                setMacro(false)
+                autoExitAt = now
+                macroCooldownUntil = now.addingTimeInterval(2)
+                macroExits = macroExits.filter { now.timeIntervalSince($0) < 30 } + [now]
+                // It keeps flipping back and forth: leave it to the flower until the 3× is sharp again.
+                if macroExits.count >= 3 {
+                    macroOffByUser = true
+                    macroExits = []
+                }
             }
         }
-    }
-
-    /// Too close for the 3×: zoom out to 0.5× (the Ultra Wide), like tapping the .5 button.
-    private func jumpToUltraWide(now: Date) {
-        let back = zoom
-        setZoom(base(.ultraWide), animated: true)
-        jumpReturnZoom = back
-        jumpedAt = now
-        farSince = nil
-        UISelectionFeedbackGenerator().selectionChanged()
     }
 
     // MARK: - QR codes

@@ -11,7 +11,7 @@ struct SettingsView: View {
         text += camera.rawSupported ? "." : "; this lens can't do it, so HEIF is used."
         text += " Lens Correction straightens the Ultra Wide's curved edges."
         text += " Sharper Zoom merges a quick burst into one cleaner photo at 1×–3× (when the Ultra Wide makes them)."
-        text += " Auto Macro jumps to 0.5× when you're too close for the 3× lens to focus, and back to 3× when you move away. At 3× the flower button keeps the 3× framing for close-ups instead."
+        text += " Auto Macro works like Apple's Camera: when you're too close for the 3× lens to focus, the Ultra Wide takes over with the same 3× framing and the flower turns yellow; when you move away, the 3× lens comes back. Tap the yellow flower to go back to the 3× lens yourself."
         return text
     }
 
