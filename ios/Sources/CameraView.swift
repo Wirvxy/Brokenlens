@@ -104,18 +104,8 @@ struct CameraView: View {
                 camera.stop()
             }
         }
-        .onChange(of: store.videoResolution) { camera.settingsChanged() }
-        .onChange(of: store.videoFPS) { camera.settingsChanged() }
-        .onChange(of: store.hdrVideo) { camera.settingsChanged() }
-        .onChange(of: store.mirrorFront) { camera.settingsChanged() }
-        .onChange(of: store.enhancedStabilization) { camera.settingsChanged() }
-        .onChange(of: store.livePhoto) { camera.settingsChanged() }
-        .onChange(of: store.photoFormat) { camera.settingsChanged() }
-        .onChange(of: store.lensCorrection) { camera.settingsChanged() }
-        .onChange(of: store.fasterShooting) { camera.settingsChanged() }
-        .onChange(of: store.scanCodes) { camera.settingsChanged() }
-        .onChange(of: store.autoMacro) { camera.macroSettingChanged() }
-        .onChange(of: store.saveLocation) { camera.locationSettingChanged() }
+        .modifier(VideoSettingsWatcher())
+        .modifier(PhotoSettingsWatcher())
         .onChange(of: library.newestID) { camera.clearThumbnail() }
         .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
         .sheet(isPresented: $showSettings) {
@@ -150,6 +140,38 @@ struct CameraView: View {
         // It only pauses if you play a video (so the sound comes out of the speaker).
         camera.cancelCountdown()
         showViewer = true
+    }
+}
+
+/// Rebuilds the camera when a video or shared setting changes (kept apart so the compiler stays quick).
+struct VideoSettingsWatcher: ViewModifier {
+    @Environment(CameraManager.self) var camera
+    @EnvironmentObject var store: LensStore
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: store.videoResolution) { camera.settingsChanged() }
+            .onChange(of: store.videoFPS) { camera.settingsChanged() }
+            .onChange(of: store.hdrVideo) { camera.settingsChanged() }
+            .onChange(of: store.mirrorFront) { camera.settingsChanged() }
+            .onChange(of: store.enhancedStabilization) { camera.settingsChanged() }
+    }
+}
+
+/// Rebuilds the camera (or updates location / macro) when a photo setting changes.
+struct PhotoSettingsWatcher: ViewModifier {
+    @Environment(CameraManager.self) var camera
+    @EnvironmentObject var store: LensStore
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: store.livePhoto) { camera.settingsChanged() }
+            .onChange(of: store.photoFormat) { camera.settingsChanged() }
+            .onChange(of: store.lensCorrection) { camera.settingsChanged() }
+            .onChange(of: store.fasterShooting) { camera.settingsChanged() }
+            .onChange(of: store.scanCodes) { camera.settingsChanged() }
+            .onChange(of: store.autoMacro) { camera.macroSettingChanged() }
+            .onChange(of: store.saveLocation) { camera.locationSettingChanged() }
     }
 }
 

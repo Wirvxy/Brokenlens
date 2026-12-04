@@ -6,6 +6,15 @@ struct SettingsView: View {
     @Environment(CameraManager.self) private var camera
     @Environment(\.dismiss) private var dismiss
 
+    private var photoFooter: String {
+        var text = "Maximum gives the most detail (Deep Fusion and Smart HDR). Faster Shooting lightens the processing only while you press the shutter quickly. ProRAW keeps all the detail for editing (big files, no aspect crop)"
+        text += camera.rawSupported ? "." : "; this lens can't do it, so HEIF is used."
+        text += " Lens Correction straightens the Ultra Wide's curved edges."
+        text += " Sharper Zoom merges a quick burst into one cleaner photo at 1×–3× (when the Ultra Wide makes them)."
+        text += " Auto Macro switches to the Ultra Wide when you're too close for the 3× lens; tap the flower to turn it off."
+        return text
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -28,11 +37,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Photo")
                 } footer: {
-                    Text("Maximum gives the most detail (Deep Fusion and Smart HDR). Faster Shooting lightens the processing only while you press the shutter quickly. ProRAW keeps all the detail for editing (big files, no aspect crop)"
-                         + (camera.rawSupported ? "." : "; this lens can't do it, so HEIF is used.")
-                         + " Lens Correction straightens the Ultra Wide's curved edges."
-                         + " Sharper Zoom merges a quick burst into one cleaner photo at 1×–3× (when the Ultra Wide makes them)."
-                         + " Auto Macro switches to the Ultra Wide when you're too close for the 3× lens; tap the flower to turn it off.")
+                    Text(photoFooter)
                 }
 
                 Section {
