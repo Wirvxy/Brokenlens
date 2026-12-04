@@ -23,8 +23,11 @@ struct CapturePlan: Equatable {
     let live: Bool
     let lensCorrection: Bool
     let fastShooting: Bool
+    /// Hand Apple's heavy processing to iOS to finish in the background (instant shutter, full quality).
+    /// Only for uncropped, non-Live, non-RAW photos, because the result can't be edited by the app.
+    let deferred: Bool
 
-    /// True when only zoom / torch / HEIF↔JPEG differ, which can change without rebuilding the session.
+    /// True when only zoom / torch / HEIF↔JPEG / deferred differ, which can change without rebuilding the session.
     func sameSetup(as other: CapturePlan) -> Bool {
         guard lens == other.lens, profile == other.profile, mirror == other.mirror, mode == other.mode,
               sharpCrop == other.sharpCrop, audio == other.audio, monitor == other.monitor,
@@ -99,6 +102,7 @@ final class CameraManager {
     @ObservationIgnored private var captureDelegates: [Int64: PhotoCaptureDelegate] = [:]
     @ObservationIgnored private var movieDelegate: MovieRecordingDelegate?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var pressureObservation: NSKeyValueObservation?
 
     // MARK: Main-thread helpers
     @ObservationIgnored private var appliedPlan: CapturePlan?
@@ -222,6 +226,7 @@ final class CameraManager {
         let photo = planMode == .photo && !monitor
         let format: PhotoFormat = photo ? store.photoFormat : .heif
         let live = photo && store.livePhoto && format != .raw
+        let deferred = photo && store.photoAspect == .fourThree && format != .raw && !live
         let micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         return CapturePlan(
             lens: lens, profile: profile, deviceZoom: deviceZoom,
@@ -236,7 +241,8 @@ final class CameraManager {
             format: format,
             live: live,
             lensCorrection: store.lensCorrection,
-            fastShooting: store.fasterShooting
+            fastShooting: store.fasterShooting,
+            deferred: deferred
         )
     }
 
@@ -668,7 +674,13 @@ final class CameraManager {
                 }
                 device.unlockForConfiguration()
             }
-            if plan.mode == .photo, current.format != plan.format {
+            if plan.mode == .photo, current.deferred != plan.deferred,
+               photoOutput.isAutoDeferredPhotoDeliverySupported {
+                session.beginConfiguration()
+                photoOutput.isAutoDeferredPhotoDeliveryEnabled = plan.deferred
+                session.commitConfiguration()
+                preparePhotoSettings(format: plan.format)
+            } else if plan.mode == .photo, current.format != plan.format {
                 preparePhotoSettings(format: plan.format)
             }
             configuredPlan = plan
@@ -701,6 +713,7 @@ final class CameraManager {
 
     /// Turns off the photo features that can't run alongside filming (or must be re-checked).
     private func relaxPhotoOutput() {
+        if photoOutput.isAutoDeferredPhotoDeliveryEnabled { photoOutput.isAutoDeferredPhotoDeliveryEnabled = false }
         if photoOutput.isFastCapturePrioritizationEnabled { photoOutput.isFastCapturePrioritizationEnabled = false }
         if photoOutput.isResponsiveCaptureEnabled { photoOutput.isResponsiveCaptureEnabled = false }
         if photoOutput.isLivePhotoCaptureEnabled { photoOutput.isLivePhotoCaptureEnabled = false }
@@ -728,6 +741,9 @@ final class CameraManager {
             guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return nil }
             session.addInput(input)
             deviceInput = input
+            pressureObservation = device.observe(\.systemPressureState, options: [.new]) { [weak self] device, _ in
+                self?.handlePressure(device)
+            }
         }
 
         // Microphone: only for video and Live Photos (otherwise iOS shows the orange dot for nothing).
@@ -839,8 +855,11 @@ final class CameraManager {
                 // Standard stabilization keeps filming light and lag-free; the heavier
                 // "extended" mode is the Enhanced Stabilization setting.
                 let format = device.activeFormat
-                let wanted: [AVCaptureVideoStabilizationMode] =
+                var wanted: [AVCaptureVideoStabilizationMode] =
                     plan.enhancedStabilization ? [.cinematicExtended, .cinematic, .standard] : [.standard]
+                if plan.enhancedStabilization, #available(iOS 18.0, *) {
+                    wanted.insert(.cinematicExtendedEnhanced, at: 0)
+                }
                 let chosen = wanted.first { format.isVideoStabilizationModeSupported($0) } ?? .off
                 connection.preferredVideoStabilizationMode = chosen
                 stabilization = Self.name(of: chosen)
@@ -871,6 +890,7 @@ final class CameraManager {
             if photoOutput.isLivePhotoCaptureEnabled { extras.append("Live") }
             if photoOutput.isAppleProRAWEnabled { extras.append("ProRAW") }
             if photoOutput.isResponsiveCaptureEnabled { extras.append("responsive") }
+            if photoOutput.isAutoDeferredPhotoDeliveryEnabled { extras.append("deferred") }
             info = "\(plan.lens.name) · \(plan.profile.name) · preview \(dims.width)×\(dims.height) @\(fps)fps · photo \(photo.width)×\(photo.height)"
                 + (extras.isEmpty ? "" : " · " + extras.joined(separator: " · "))
         }
@@ -913,6 +933,10 @@ final class CameraManager {
             }
             if plan.fastShooting, photoOutput.isFastCapturePrioritizationSupported {
                 photoOutput.isFastCapturePrioritizationEnabled = true
+            }
+            // Apple's own trick: the shutter is free again at once and iOS finishes Deep Fusion later.
+            if plan.deferred, photoOutput.isAutoDeferredPhotoDeliverySupported {
+                photoOutput.isAutoDeferredPhotoDeliveryEnabled = true
             }
         } else {
             if photoOutput.isZeroShutterLagEnabled { photoOutput.isZeroShutterLagEnabled = false }
@@ -978,7 +1002,7 @@ final class CameraManager {
         case .cinematic: return "cinematic"
         case .standard: return "standard"
         case .off: return "off"
-        default: return "auto"
+        default: return "enhanced"
         }
     }
 
@@ -1185,9 +1209,11 @@ final class CameraManager {
             let id = settings.uniqueID
             let delegate = PhotoCaptureDelegate(
                 willCapture: { DispatchQueue.main.async { self.flashBlink() } },
-                completion: { data, liveURL in
+                completion: { data, liveURL, isProxy in
                     self.sessionQueue.async { self.captureDelegates[id] = nil }
-                    if let data {
+                    if let data, isProxy {
+                        self.saveProxy(data)
+                    } else if let data {
                         self.savePhoto(data, liveURL: liveURL, longToShort: crop)
                     } else {
                         if let liveURL { try? FileManager.default.removeItem(at: liveURL) }
@@ -1226,6 +1252,18 @@ final class CameraManager {
             }, failed: {
                 if let pairedVideo { try? FileManager.default.removeItem(at: pairedVideo) }
             })
+        }
+    }
+
+    /// A deferred photo: saved now as a "proxy", and Photos finishes Apple's processing in the background.
+    private func saveProxy(_ data: Data) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let thumb = Self.thumbnail(from: data) {
+                DispatchQueue.main.async { self.thumbnail = thumb }
+            }
+            self.addToLibrary { request in
+                request.addResource(with: .photoProxy, data: data, options: nil)
+            }
         }
     }
 
@@ -1382,6 +1420,25 @@ final class CameraManager {
         }
     }
 
+    // MARK: - Heat
+
+    /// When the phone gets hot, 60 fps drops to 30 so the picture keeps flowing instead of stuttering
+    /// (or iOS stopping the camera). The next mode or lens change restores the normal rate.
+    private func handlePressure(_ device: AVCaptureDevice) {
+        let level = device.systemPressureState.level
+        guard level == .serious || level == .critical else { return }
+        sessionQueue.async {
+            guard self.deviceInput?.device == device, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let frame = device.activeVideoMinFrameDuration.seconds
+            guard frame > 0, 1 / frame > 31 else { return }
+            let cap = CMTime(value: 1, timescale: 30)
+            let slowest = device.activeVideoMaxFrameDuration > cap ? device.activeVideoMaxFrameDuration : cap
+            Self.setFrameDurations(device, fastest: cap, slowest: slowest)
+            DispatchQueue.main.async { self.showToast("Phone is warm · 30 fps to stay smooth") }
+        }
+    }
+
     // MARK: - Small UI helpers
 
     private func flashBlink() {
@@ -1398,14 +1455,15 @@ final class CameraManager {
     }
 }
 
-/// Keeps one photo (and its Live Photo video) until it's finished, then hands them back.
+/// Keeps one photo (its Live Photo video, or its deferred proxy) until it's finished, then hands them back.
 final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let willCapture: () -> Void
-    private let completion: (Data?, URL?) -> Void
+    private let completion: (Data?, URL?, Bool) -> Void
     private var data: Data?
     private var liveURL: URL?
+    private var isProxy = false
 
-    init(willCapture: @escaping () -> Void, completion: @escaping (Data?, URL?) -> Void) {
+    init(willCapture: @escaping () -> Void, completion: @escaping (Data?, URL?, Bool) -> Void) {
         self.willCapture = willCapture
         self.completion = completion
     }
@@ -1420,6 +1478,14 @@ final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         }
     }
 
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCapturingDeferredPhotoProxy deferredPhotoProxy: AVCaptureDeferredPhotoProxy?,
+                     error: Error?) {
+        if error == nil, let representation = deferredPhotoProxy?.fileDataRepresentation() {
+            data = representation
+            isProxy = true
+        }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
                      duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
@@ -1431,7 +1497,7 @@ final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        completion(data, liveURL)
+        completion(data, liveURL, isProxy)
     }
 }
 

@@ -13,6 +13,17 @@ final class PreviewUIView: UIView {
     var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)?
     var onSwipe: ((Bool) -> Void)?                  // true = finger moved to the right
     var onShutter: (() -> Void)?                    // volume buttons
+    private var volumeInteraction: UIInteraction?
+
+    /// Volume buttons only take pictures while the camera is on screen (not in the viewer or Settings).
+    var volumeShutterEnabled = true {
+        didSet {
+            guard volumeShutterEnabled != oldValue else { return }
+            if #available(iOS 17.2, *), let interaction = volumeInteraction as? AVCaptureEventInteraction {
+                interaction.isEnabled = volumeShutterEnabled
+            }
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -37,6 +48,7 @@ final class PreviewUIView: UIView {
                 if event.phase == .ended { self?.onShutter?() }
             }
             addInteraction(interaction)
+            volumeInteraction = interaction
         }
     }
 
@@ -75,6 +87,7 @@ struct CameraPreview: UIViewRepresentable {
     var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)? = nil
     var onSwipe: ((Bool) -> Void)? = nil
     var onShutter: (() -> Void)? = nil
+    var volumeShutter = true
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
@@ -95,5 +108,6 @@ struct CameraPreview: UIViewRepresentable {
         view.onPinch = onPinch
         view.onSwipe = onSwipe
         view.onShutter = onShutter
+        view.volumeShutterEnabled = volumeShutter
     }
 }

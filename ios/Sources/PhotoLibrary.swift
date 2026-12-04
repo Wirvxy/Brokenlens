@@ -15,6 +15,7 @@ final class PhotoLibrary {
 
     @ObservationIgnored let imageManager = PHCachingImageManager()
     @ObservationIgnored private var observer: ChangeObserver?
+    @ObservationIgnored private var cached: [PHAsset] = []
     @ObservationIgnored private let queue = DispatchQueue(label: "brokenlens.library", qos: .userInitiated)
 
     var canRead: Bool { status == .authorized || status == .limited }
@@ -22,8 +23,8 @@ final class PhotoLibrary {
     init() {
         status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if canRead {
-            startWatching()
-            reload()
+            // Photos is opened just after the camera, so it never slows the launch.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshStatus() }
         }
     }
 
@@ -71,12 +72,14 @@ final class PhotoLibrary {
     }
 
     private func startWatching() {
-        guard observer == nil else { return }
-        let watcher = ChangeObserver { [weak self] in
-            DispatchQueue.main.async { self?.reload() }
+        queue.async {
+            guard self.observer == nil else { return }
+            let watcher = ChangeObserver { [weak self] in
+                DispatchQueue.main.async { self?.reload() }
+            }
+            PHPhotoLibrary.shared().register(watcher)
+            self.observer = watcher
         }
-        PHPhotoLibrary.shared().register(watcher)
-        observer = watcher
     }
 
     func reload() {
@@ -120,16 +123,44 @@ final class PhotoLibrary {
 
     // MARK: Viewer helpers
 
-    /// Loads a screen-sized picture (a quick blurry one first, then the sharp one). Calls back on the main thread.
-    func requestImage(for asset: PHAsset, update: @escaping (UIImage?) -> Void) -> PHImageRequestID {
+    private static let viewerSize = CGSize(width: 2400, height: 2400)
+
+    private static func viewerOptions() -> PHImageRequestOptions {
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
-        return imageManager.requestImage(for: asset, targetSize: CGSize(width: 2400, height: 2400),
-                                         contentMode: .aspectFit, options: options) { image, _ in
+        return options
+    }
+
+    /// Loads a screen-sized picture (a quick blurry one first, then the sharp one). Calls back on the main thread.
+    func requestImage(for asset: PHAsset, update: @escaping (UIImage?) -> Void) -> PHImageRequestID {
+        imageManager.requestImage(for: asset, targetSize: Self.viewerSize, contentMode: .aspectFit,
+                                  options: Self.viewerOptions()) { image, _ in
             DispatchQueue.main.async { update(image) }
         }
+    }
+
+    /// Loads the photos on each side of the one on screen ahead of time, so swiping is instant.
+    func preheat(around id: String?) {
+        guard let id, let index = assets.lastIndex(where: { $0.localIdentifier == id }) else { return }
+        let wanted = Array(assets[max(0, index - 2)...min(assets.count - 1, index + 2)])
+        let stale = cached.filter { !wanted.contains($0) }
+        let fresh = wanted.filter { !cached.contains($0) }
+        if !stale.isEmpty {
+            imageManager.stopCachingImages(for: stale, targetSize: Self.viewerSize, contentMode: .aspectFit,
+                                           options: Self.viewerOptions())
+        }
+        if !fresh.isEmpty {
+            imageManager.startCachingImages(for: fresh, targetSize: Self.viewerSize, contentMode: .aspectFit,
+                                            options: Self.viewerOptions())
+        }
+        cached = wanted
+    }
+
+    func stopPreheating() {
+        imageManager.stopCachingImagesForAllAssets()
+        cached = []
     }
 
     func cancel(_ request: PHImageRequestID) {

@@ -13,12 +13,15 @@ Liquid Glass controls (frosted glass on iOS 17-18).
   When iOS hides the main lens, 1×–3× are made by the Ultra Wide in its full-sensor mode
 - Controls card (⋯): flash, Live Photo, aspect 4:3 / 1:1 / 16:9, timer, exposure, grid,
   photo quality (Maximum / Balanced / Fastest), format (HEIF / JPEG / Apple ProRAW)
-- Fast shutter: zero shutter lag, responsive capture, prepared captures, "Prioritize Faster Shooting"
+- Fast shutter: zero shutter lag, responsive capture, prepared captures, "Prioritize Faster Shooting",
+  and deferred processing (like Apple's Camera: iOS finishes the full-quality photo in the background)
 - Lens Correction for the Ultra Wide's edges
 - Video: HD or 4K, 24 / 30 / 60 fps, HDR (HLG), standard or enhanced stabilization, sound,
   still photos while filming
 - Built-in viewer: tap the thumbnail to see your photos and videos without leaving the app
-  (swipe, pinch/double-tap zoom, play, share, favorite, delete)
+  (swipe, pinch/double-tap zoom, play, share, favorite, delete). The camera stays live behind it,
+  and the photos on each side are loaded in advance
+- Heat guard: when the phone gets hot, 60 fps drops to 30 so the picture stays smooth
 - Tap to focus, long-press for AE/AF lock, volume buttons as shutter (iOS 17.2+)
 - Lens Lab (in Settings): tests every lens and mode and remembers what works
 

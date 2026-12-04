@@ -56,7 +56,9 @@ struct PhotoViewer: View {
         .onChange(of: current) { _, value in
             if value != library.newestID { follow = false }
             zoomed = false
+            library.preheat(around: value)
         }
+        .onDisappear { library.stopPreheating() }
     }
 
     private var currentAsset: PHAsset? {
@@ -203,6 +205,7 @@ struct PhotoViewer: View {
 /// One photo or video in the viewer.
 struct AssetPage: View {
     @Environment(PhotoLibrary.self) var library
+    @Environment(CameraManager.self) var camera
     let asset: PHAsset
     let isCurrent: Bool
     @Binding var zoomed: Bool
@@ -261,6 +264,7 @@ struct AssetPage: View {
     private func play() {
         guard !loadingVideo else { return }
         loadingVideo = true
+        camera.stop() // frees the speaker; the camera restarts when the viewer closes
         library.requestPlayerItem(for: asset) { item in
             loadingVideo = false
             guard let item else { return }

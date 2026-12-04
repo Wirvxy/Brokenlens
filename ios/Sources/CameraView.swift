@@ -23,7 +23,8 @@ struct CameraView: View {
             ZStack(alignment: .topLeading) {
                 Color.black
 
-                Viewfinder(grid: store.grid, openSettings: { showSettings = true })
+                Viewfinder(grid: store.grid, volumeShutter: !showViewer && !showSettings,
+                           openSettings: { showSettings = true })
                     .frame(width: preview.width, height: preview.height)
                     .position(x: preview.midX, y: preview.midY)
 
@@ -97,6 +98,7 @@ struct CameraView: View {
         .onChange(of: store.photoFormat) { camera.settingsChanged() }
         .onChange(of: store.lensCorrection) { camera.settingsChanged() }
         .onChange(of: store.fasterShooting) { camera.settingsChanged() }
+        .onChange(of: store.photoAspect) { camera.settingsChanged() }
         .onChange(of: library.newestID) { camera.clearThumbnail() }
         .onChange(of: camera.mode) { if panel == .exposure { panel = .controls } }
         .sheet(isPresented: $showSettings) {
@@ -108,6 +110,7 @@ struct CameraView: View {
         .fullScreenCover(isPresented: $showViewer, onDismiss: { camera.start() }) {
             PhotoViewer()
                 .environment(library)
+                .environment(camera)
                 .zoomTransition(id: "thumbnail", in: viewerSpace)
         }
     }
@@ -126,7 +129,9 @@ struct CameraView: View {
 
     private func openViewer() {
         guard !camera.isRecording else { return }
-        camera.stop() // the camera rests while you look at photos (saves battery, frees the speaker)
+        // The camera stays live underneath, so closing the viewer is instant.
+        // It only pauses if you play a video (so the sound comes out of the speaker).
+        camera.cancelCountdown()
         showViewer = true
     }
 }
@@ -183,6 +188,7 @@ struct PressStyle: ButtonStyle {
 struct Viewfinder: View {
     @Environment(CameraManager.self) var camera
     let grid: Bool
+    let volumeShutter: Bool
     let openSettings: () -> Void
     @State var focusPoint: CGPoint?
     @State var focusID = 0
@@ -205,7 +211,8 @@ struct Viewfinder: View {
                     },
                     onPinch: { scale, state in camera.pinch(scale: scale, state: state) },
                     onSwipe: { camera.swipeMode(towardsRight: $0) },
-                    onShutter: { camera.shutterPressed() }
+                    onShutter: { camera.shutterPressed() },
+                    volumeShutter: volumeShutter
                 )
             }
             if grid { GridOverlay() }
